@@ -1405,6 +1405,37 @@ def headers():
     }
 
 
+def account_quote_status(cached_quote):
+    quote = cached_quote.get("quote") or {}
+    now = market_now()
+    timestamps = {key: broker_timestamp(quote.get(key)) for key in ("bid_date", "ask_date", "trade_date")}
+    ages = {key: (now - stamp).total_seconds() if stamp else None for key, stamp in timestamps.items()}
+    prices = {}
+    for key in ("bid", "ask", "last"):
+        value = safe_float(quote.get(key), None)
+        prices[key] = value if value is not None and math.isfinite(value) and value > 0 else None
+    fetched = cached_quote.get("success")
+    recent_fetch = fetched is not None and 0 <= time.time() - fetched <= 60
+    pair_present = quote.get("bid") is not None or quote.get("ask") is not None
+    valid_pair = prices["bid"] is not None and prices["ask"] is not None and prices["ask"] >= prices["bid"]
+    fresh_pair = valid_pair and all(ages[key] is not None and 0 <= ages[key] <= 30 for key in ("bid_date", "ask_date"))
+    fresh_last = prices["last"] is not None and ages["trade_date"] is not None and 0 <= ages["trade_date"] <= 30
+    source = "BID_ASK" if valid_pair else "LAST" if not pair_present and prices["last"] is not None else "NONE"
+    stamp = min(timestamps["bid_date"], timestamps["ask_date"]) if valid_pair and timestamps["bid_date"] and timestamps["ask_date"] else timestamps["trade_date"] if source == "LAST" else None
+    valid = valid_pair if pair_present else prices["last"] is not None
+    state = "CONNECTION ERROR" if cached_quote.get("error") else "INVALID QUOTE" if quote and not valid else "FRESH" if recent_fetch and (fresh_pair or (not pair_present and fresh_last)) else "STALE / UNVERIFIED"
+    return {
+        "symbol": quote.get("symbol"), "timestamp": stamp.isoformat() if stamp else "",
+        "bid_timestamp": timestamps["bid_date"], "ask_timestamp": timestamps["ask_date"],
+        "trade_timestamp": timestamps["trade_date"], "age_seconds": (now - stamp).total_seconds() if stamp else None,
+        "price_source": source, "status": state, "last_trade_status": "FRESH" if fresh_last else "STALE / UNVERIFIED",
+        "last_trade_age_seconds": ages["trade_date"],
+        "observation_scope": "Most recently fetched quote across bot, dashboard and tournament; not necessarily SPY underlying",
+        "last_success": datetime.fromtimestamp(fetched, MARKET_TZ).isoformat() if fetched else None,
+        "error": cached_quote.get("error"),
+    }
+
+
 def connected_account_snapshot():
     config = load_config()
     try:
@@ -1412,22 +1443,11 @@ def connected_account_snapshot():
         status = BROKER.account(connection)
         with BROKER.lock:
             cached_quote = dict(BROKER.quotes.get(connection.key, {}))
-        quote = cached_quote.get("quote", {})
-        observation = quote_execution_snapshot(quote)
-        age = observation.get("quote_age_seconds")
-        fetched = cached_quote.get("success")
-        fresh = isinstance(age, (int, float)) and 0 <= age <= 30 and fetched is not None and time.time() - fetched <= 60
-        status["market_data"] = {
-            "environment": "SANDBOX — DELAYED (~15 minutes)" if connection.environment == "sandbox" else "PRODUCTION (freshness verified separately)",
-            "symbol": quote.get("symbol"), "timestamp": observation.get("quote_timestamp"),
-            "bid_timestamp": broker_timestamp(quote.get("bid_date")),
-            "ask_timestamp": broker_timestamp(quote.get("ask_date")),
-            "trade_timestamp": broker_timestamp(quote.get("trade_date")),
-            "age_seconds": age, "price_source": observation.get("price_source"),
-            "status": "CONNECTION ERROR" if cached_quote.get("error") else ("FRESH" if fresh else "STALE / UNVERIFIED"),
-            "last_success": datetime.fromtimestamp(fetched, MARKET_TZ).isoformat() if fetched else None,
-            "error": cached_quote.get("error"),
-        }
+        try:
+            status["market_data"] = account_quote_status(cached_quote)
+        except Exception:
+            status["market_data"] = {"status": "INVALID QUOTE", "error": "Quote diagnostic data unavailable"}
+        status["market_data"]["environment"] = "SANDBOX — DELAYED (~15 minutes)" if connection.environment == "sandbox" else "PRODUCTION (freshness verified separately)"
     except BrokerConnectionError as error:
         status = {"environment_label": "UNKNOWN / CONNECTION ERROR", "masked_account": "N/A",
                   "validated": False, "stale": True, "balances": {}, "error": str(error),
@@ -1463,6 +1483,9 @@ def render_connected_account(status):
                     "Entry Limit Set By": status.get("max_new_entry_limited_by") or "N/A"})
     market = status.get("market_data", {})
     quote_metrics = {"Market Data Environment": market.get("environment") or "UNKNOWN",
+                     "Quote Coverage": market.get("observation_scope") or "N/A",
+                     "Last Trade Status (separate from bid/ask)": market.get("last_trade_status") or "N/A",
+                     "Last Trade Age (seconds)": market.get("last_trade_age_seconds") if market.get("last_trade_age_seconds") is not None else "N/A",
                      "Quote Status": market.get("status") or "UNVERIFIED", "Quote Symbol": market.get("symbol") or "N/A",
                      "Broker Quote Timestamp": market.get("timestamp") or "N/A",
                      "Quote Price Source": market.get("price_source") or "N/A",
@@ -9401,6 +9424,7 @@ button {{
 
 <h1>Trading Bot Dashboard</h1>
 <section class="card"><h2>Connected Broker Account</h2>
+<div id="account-refresh-status" role="status"></div>
 <div id="connected-account">Loading verified broker balances…</div></section>
 
 <section class="card">
@@ -10952,17 +10976,29 @@ async function refreshLiveDashboard() {{
 setInterval(refreshLiveDashboard, 1000);
 setInterval(updateTournamentTrades, 5000);
 let accountRefreshBusy = false;
+let lastAccountEnvironmentLabel = null;
 async function updateConnectedAccount() {{
     if (accountRefreshBusy) return;
     accountRefreshBusy = true;
     try {{
         const data = await getJson("/api/account");
-        const panel = document.getElementById("connected-account");
-        if (panel && panel.innerHTML !== data.html) panel.innerHTML = data.html;
-        document.getElementById("broker-environment-label").textContent = data.account.environment_label;
+        if (!data.account || typeof data.account.environment_label !== "string") throw new Error("Invalid account response");
+        lastAccountEnvironmentLabel = data.account.environment_label;
+        const label = document.getElementById("broker-environment-label");
+        if (label) label.textContent = lastAccountEnvironmentLabel;
+        const refreshStatus = document.getElementById("account-refresh-status");
+        try {{
+            const panel = document.getElementById("connected-account");
+            if (panel && typeof data.html === "string" && panel.innerHTML !== data.html) panel.innerHTML = data.html;
+            if (refreshStatus) refreshStatus.textContent = "";
+        }} catch (renderError) {{
+            if (refreshStatus) refreshStatus.textContent = "Account verified response received; panel rendering failed. Retrying.";
+        }}
     }} catch (error) {{
-        document.getElementById("broker-environment-label").textContent = "UNKNOWN / CONNECTION ERROR";
-        document.getElementById("connected-account").textContent = "Account refresh failed — values unavailable. Retrying.";
+        const label = document.getElementById("broker-environment-label");
+        if (label) label.textContent = lastAccountEnvironmentLabel ? `${{lastAccountEnvironmentLabel}} (last response; refresh unavailable)` : "UNKNOWN / account refresh unavailable";
+        const refreshStatus = document.getElementById("account-refresh-status");
+        if (refreshStatus) refreshStatus.textContent = "Account UI refresh failed; displayed values may be stale. Retrying.";
     }} finally {{ accountRefreshBusy = false; }}
 }}
 updateConnectedAccount();
