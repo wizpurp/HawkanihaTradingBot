@@ -3,7 +3,7 @@ import os
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import dashboard
 
@@ -206,6 +206,66 @@ class OriginalMoneySettingsTest(unittest.TestCase):
             patch.object(dashboard, "execute_entry_buy", return_value=execute_return) as execute_entry_buy:
             dashboard.process_pending_entry(config)
             return dashboard.get_pending_entry(), execute_entry_buy
+
+    def confirmed_execution(self, spy_age=0, option_age=0, ask=0.25, status="filled"):
+        config = self.create_pending_for_momentum(0.23, breakout_enabled=True)
+        config.update(bot_budget=30, maximum_position_cost_dollars=30,
+                      require_realtime_entry_quotes=True, max_entry_quote_age_seconds=5)
+        pending = dashboard.get_pending_entry()
+        pending["market_context"]["spy_quote_timestamp"] = time.time() - 120
+        pending["started_epoch"] = time.time() - 120
+        dashboard.set_pending_entry(pending)
+        symbol = pending["option_symbol"]
+        quotes = [
+            dict(symbol=symbol, bid=0.24, ask=0.25, trade_date=time.time() - 8),
+            dict(symbol="SPY", last=700, trade_date=time.time() - spy_age),
+            dict(symbol=symbol, last=ask, ask=ask, trade_date=time.time() - option_age),
+        ]
+        response = Mock(status_code=200, text=json.dumps({"order": {"status": status, "avg_fill_price": ask}}))
+        account = {"validated": True, "balances": {"entry_buying_power": 50}}
+        with patch.multiple(dashboard, load_config=lambda: config, scanner_market_is_open=lambda: True,
+                            option_market_is_open=lambda: True, resolve_connection=Mock(), headers=dict,
+                            market_data_environment=lambda: "PRODUCTION", add_bot_reason=Mock(),
+                            record_shadow_gate_state_from_pending=Mock(), log_bot_audit=Mock(),
+                            update_opening_range_breakout_confirmation=Mock(return_value={
+                                "status": "PASS", "count": 2, "required": 2}),
+                            sync_trade_limits_from_file=Mock(return_value=(0, 0)),
+                            exit_recovery_block_reason=Mock(return_value=""),
+                            validate_buy_position_cap=Mock(return_value=(True, "", 0, 1)),
+                            resolve_actual_entry_price=Mock(return_value=(ask, "BROKER_COST_BASIS", "")),
+                            clear_position_exit_state=Mock(), release_closed_exit=Mock(), log_trade=Mock()), \
+                patch.object(dashboard.BROKER, "account", return_value=account), \
+                patch.object(dashboard, "get_market_quote", side_effect=quotes) as fetch, \
+                patch.object(dashboard, "broker_request", return_value=response) as broker:
+            self.assertTrue(dashboard.process_pending_entry(config))
+            self.assertFalse(dashboard.process_pending_entry(config))
+            self.assertEqual([call.args[0] for call in fetch.call_args_list], [symbol, "SPY", symbol])
+        return broker, dashboard.load_pending_history_rows()[-1]
+
+    def test_confirmed_refresh_reaches_mock_broker_once(self):
+        broker, row = self.confirmed_execution()
+        broker.assert_called_once()
+        self.assertEqual(broker.call_args.args, ("POST", "/accounts/{account}/orders"))
+        order = broker.call_args.kwargs["data"]
+        self.assertEqual((order["side"], order["quantity"], order["option_symbol"]),
+                         ("buy_to_open", "1", row["option_symbol"]))
+        self.assertEqual(row["execution_status"], "FILLED")
+        self.assertIn("Execution: FILLED", dashboard.render_pending_entry_history([row], 20))
+
+    def test_confirmed_refresh_still_blocks_stale_or_expensive_quotes(self):
+        for overrides, reason in [({"spy_age": 90}, "SPY quote age"), ({"option_age": 8}, "option quote age"),
+                                  ({"ask": 0.31}, "maximum position cost")]:
+            with self.subTest(reason=reason):
+                broker, row = self.confirmed_execution(**overrides)
+                broker.assert_not_called()
+                self.assertEqual(row["execution_status"], "BLOCKED")
+                self.assertIn(reason, row["execution_reason"])
+
+    def test_confirmation_is_not_broker_acceptance(self):
+        for status, expected in [("rejected", "REJECTED"), ("accepted", "SUBMITTED"), ("unexpected", "UNKNOWN")]:
+            broker, row = self.confirmed_execution(status=status)
+            broker.assert_called_once()
+            self.assertEqual(row["execution_status"], expected)
 
     def test_pending_momentum_097_to_101_passes(self):
         config = self.create_pending_for_momentum(0.97)

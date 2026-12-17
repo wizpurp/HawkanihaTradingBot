@@ -3653,7 +3653,9 @@ def pending_history_record(pending, final_status=None, cancellation_reason=None,
         "updated_epoch": now_epoch,
         "completed_epoch": now_epoch if status in ["CANCELLED", "BUY SUBMITTED", "CONFIRMED"] else None,
         "final_status": status,
-        "cancellation_reason": cancellation_reason or pending.get("reason", ""),
+        "execution_status": pending.get("execution_status", ""),
+        "execution_reason": pending.get("execution_reason", ""),
+        "cancellation_reason": cancellation_reason or (pending.get("reason", "") if status == "CANCELLED" else ""),
         "buy_submitted": bool(buy_submitted)
     }
 
@@ -5887,69 +5889,68 @@ def entry_funds_check(config, contract, contracts, reference_price):
 
 
 @broker_session
-def execute_entry_buy(config, decision, side, contract, contracts, reference_price, market_context, label="ENTRY"):
+def execute_entry_buy(config, decision, side, contract, contracts, reference_price, market_context, label="ENTRY", outcome=None):
+    def blocked(reason):
+        if outcome is not None:
+            outcome.update(execution_status="BLOCKED", execution_reason=reason)
+        add_bot_reason(reason)
+        log_bot_audit("SKIP", decision, config.get("symbol", ""), market_context, config,
+                      option_symbol=contract.get("symbol", ""), skip_reason=reason)
+        return False
+
     current_config = load_config()
     if (not current_config.get("bot_enabled") or
             config.get("broker_selection_version", 0) != current_config.get("broker_selection_version", 0)):
-        add_bot_reason("ENTRY skipped: bot disabled or account selection changed")
-        return False
+        return blocked("ENTRY skipped: bot disabled or account selection changed")
     if not current_config.get("auto_entries_enabled"):
-        add_bot_reason(f"{label} skipped: new automatic entries are disabled")
-        log_bot_audit("SKIP", decision, config.get("symbol", ""), market_context, config,
-                      option_symbol=contract.get("symbol", ""), skip_reason="automatic entries disabled")
-        return False
+        return blocked("automatic entries disabled")
     try:
         if not BROKER.account(resolve_connection(current_config))["validated"]:
-            add_bot_reason("ENTRY skipped: selected broker account not validated")
-            return False
+            return blocked("selected broker account not validated")
     except BrokerConnectionError:
-        add_bot_reason("ENTRY skipped: broker connection unavailable")
-        return False
+        return blocked("broker connection unavailable")
     if not option_market_is_open():
-        add_bot_reason(f"{label} skipped: options market is closed")
-        log_bot_audit(
-            "SKIP",
-            decision,
-            config.get("symbol", ""),
-            market_context,
-            config,
-            option_symbol=contract.get("symbol", ""),
-            skip_reason="options market closed"
-        )
-        return False
+        return blocked("options market closed")
 
     safety = log_direction_safety_result(f"{label} ORDER SAFETY", decision, market_context)
     if not safety["passed"]:
-        add_bot_reason("SIGNAL DIRECTION MISMATCH: order submission cancelled")
-        log_bot_audit(
-            "SKIP",
-            decision,
-            config.get("symbol", ""),
-            market_context,
-            config,
-            option_symbol=contract.get("symbol", ""),
-            skip_reason=(
-                "SIGNAL DIRECTION MISMATCH "
-                f"bullish={safety['bullish_score']} bearish={safety['bearish_score']} "
-                f"confidence={safety['confidence']} dominance={safety['dominance_percent']:.1f}% "
-                f"selected={safety['selected_direction']} winner={safety['winning_direction']}"
-            )
+        return blocked(
+            f"SIGNAL DIRECTION MISMATCH bullish={safety['bullish_score']} bearish={safety['bearish_score']} "
+            f"confidence={safety['confidence']} dominance={safety['dominance_percent']:.1f}% "
+            f"selected={safety['selected_direction']} winner={safety['winning_direction']}"
         )
-        return False
+
+    if label == "MOMENTUM ENTRY" and current_config.get("require_realtime_entry_quotes"):
+        underlying = current_config.get("symbol", "SPY")
+        underlying_quote = get_market_quote(underlying) or {}
+        snapshot = quote_execution_snapshot(underlying_quote)
+        price = valid_price(snapshot["selected_price"])
+        if (underlying_quote.get("symbol") != underlying or not price or not math.isfinite(price)
+                or (snapshot["quote_age_seconds"] or 0) < 0):
+            return blocked("ENTRY blocked: invalid underlying quote refresh")
+        market_context = dict(market_context, price=price, spy_quote_timestamp=snapshot["quote_timestamp"],
+                              spy_quote_age_seconds=snapshot["quote_age_seconds"])
+        option = get_market_quote(contract["symbol"]) or {}
+        ask = valid_price(option.get("ask"))
+        if option.get("symbol") != contract["symbol"] or not ask or not math.isfinite(ask):
+            return blocked("ENTRY blocked: invalid locked option quote refresh")
+        contract = option
+        if option_position_cost(ask, contracts) > current_config.get("maximum_position_cost_dollars", 100):
+            return blocked("ENTRY blocked: refreshed ask exceeds maximum position cost")
 
     entry_diagnostics = entry_execution_diagnostics(market_context, contract)
-    fresh, freshness_reason = entry_quote_freshness(config, contract, market_context)
+    fresh, freshness_reason = entry_quote_freshness(current_config, contract, market_context)
     if not fresh:
-        add_bot_reason(freshness_reason)
-        log_bot_audit("SKIP", decision, config.get("symbol", ""), market_context, config,
-                      option_symbol=contract.get("symbol", ""), skip_reason=freshness_reason)
-        return False
+        return blocked(freshness_reason)
     funds_ok, funds_reason = entry_funds_check(current_config, contract, contracts, reference_price)
     if not funds_ok:
-        add_bot_reason(f"{label} skipped: {funds_reason}")
-        log_bot_audit("SKIP", decision, config.get("symbol", ""), market_context, config,
-                      option_symbol=contract.get("symbol", ""), skip_reason=funds_reason)
-        return False
+        return blocked(funds_reason)
+    if label == "MOMENTUM ENTRY":
+        if not option_market_is_open():
+            return blocked("options market closed")
+        fresh, freshness_reason = entry_quote_freshness(current_config, contract, market_context)
+        if not fresh:
+            return blocked(freshness_reason)
     ok, order_status, status, text = submit_and_parse_option_order(
         contract["symbol"],
         contracts,
@@ -5959,7 +5960,22 @@ def execute_entry_buy(config, decision, side, contract, contracts, reference_pri
     order_id = extract_order_id(text)
 
     if ok:
+        if outcome is not None:
+            outcome.update(execution_status="SUBMITTED", execution_reason="")
         order_execution = fetch_broker_order_execution(order_id, text)
+        broker_status = order_execution.get("order_status") or order_status
+        if broker_status == "rejected":
+            if outcome is not None:
+                outcome.update(execution_status="REJECTED", execution_reason="Broker rejected submitted order")
+            log_bot_audit("SKIP", decision, config.get("symbol", ""), market_context, config,
+                          option_symbol=contract["symbol"], skip_reason="Broker rejected submitted order",
+                          order_status=broker_status, order_id=order_id)
+            return False
+        if outcome is not None:
+            if broker_status == "filled":
+                outcome["execution_status"] = "FILLED"
+            elif broker_status in ("canceled", "expired", "error"):
+                outcome.update(execution_status="UNKNOWN", execution_reason=broker_status)
         fill_price = order_execution.get("fill_price")
         midpoint = valid_price(entry_diagnostics.get("EntryOptionMidpoint"))
         entry_diagnostics.update({
@@ -6007,6 +6023,9 @@ def execute_entry_buy(config, decision, side, contract, contracts, reference_pri
         add_bot_reason(f"SIGNAL entered {side}: {'; '.join(market_context.get('decision_reasons', []))}")
         return True
 
+    if outcome is not None:
+        result = "BLOCKED" if status == 0 else "REJECTED" if order_status == "rejected" else "UNKNOWN"
+        outcome.update(execution_status=result, execution_reason=order_status or f"HTTP {status}")
     add_bot_reason(f"SIGNAL entry rejected or not accepted: {order_status}")
     skip_reason = order_status if order_status == "Max Open Contracts reached" else "entry rejected or not accepted"
     log_bot_audit(
@@ -6317,12 +6336,15 @@ def process_pending_entry(config):
         if isinstance(quote, dict):
             entry_contract.update(quote)
             entry_contract["symbol"] = option_symbol
-        buy_submitted = execute_entry_buy(config, decision, side, entry_contract, contracts, current_price, market_context, label="MOMENTUM ENTRY")
-        upsert_pending_history(
-            pending,
-            final_status="BUY SUBMITTED" if buy_submitted else "CONFIRMED",
-            buy_submitted=buy_submitted
-        )
+        outcome = {"execution_status": "UNKNOWN", "execution_reason": "No verified order response"}
+        try:
+            execute_entry_buy(config, decision, side, entry_contract, contracts, current_price,
+                              market_context, label="MOMENTUM ENTRY", outcome=outcome)
+        finally:
+            pending.update(outcome)
+            set_pending_entry(pending)
+            upsert_pending_history(pending, final_status="CONFIRMED",
+                                   buy_submitted=outcome["execution_status"] in ("SUBMITTED", "FILLED"))
         return True
 
     if time.time() >= float(pending.get("expires_epoch") or 0):
@@ -8321,6 +8343,8 @@ def friendly_pending_status(status):
 def render_current_pending_entry(pending):
     pending = refresh_pending_time_remaining(dict(pending or default_pending_entry()))
     if not pending.get("active"):
+        if pending.get("execution_status"):
+            return f"Last confirmed entry: {escape_html(pending['execution_status'])} {escape_html(pending.get('execution_reason', ''))}"
         return "No Pending Entry"
 
     return f"""
@@ -8366,6 +8390,8 @@ def render_pending_entry_history(history, limit):
         breakout_progress = f"""{row.get("current_breakout_candle", 0)}/{row.get("required_breakout_candles", 0)}"""
         final_status = row.get("final_status") or row.get("status") or "WAITING"
         buy_line = "<br>BUY SUBMITTED" if row.get("buy_submitted") else ""
+        if row.get("execution_status"):
+            buy_line = f"<br>Execution: {escape_html(row['execution_status'])} {escape_html(row.get('execution_reason', ''))}"
         cancel_reason = row.get("cancellation_reason") or ""
         cancel_line = f"""<br>Cancellation Reason: {escape_html(cancel_reason)}""" if cancel_reason else ""
         html.append(f"""
@@ -10363,7 +10389,9 @@ function renderPendingEntry(pending) {{
 
     pending = pending || {{}};
     if (!pending.active) {{
-        el.innerHTML = "No Pending Entry";
+        el.textContent = pending.execution_status
+            ? "Last confirmed entry: " + pending.execution_status + " " + (pending.execution_reason || "")
+            : "No Pending Entry";
         return;
     }}
 
@@ -10412,7 +10440,9 @@ function renderPendingEntryHistory(history, limit) {{
 
     el.innerHTML = rows.map((row) => {{
         const breakoutProgress = `${{row.current_breakout_candle ?? 0}}/${{row.required_breakout_candles ?? 0}}`;
-        const buyLine = row.buy_submitted ? "<br>BUY SUBMITTED" : "";
+        const buyLine = row.execution_status
+            ? "<br>Execution: " + escapeHtml(row.execution_status) + " " + escapeHtml(row.execution_reason || "")
+            : row.buy_submitted ? "<br>BUY SUBMITTED" : "";
         const cancelLine = row.cancellation_reason ? `<br>Cancellation Reason: ${{escapeHtml(row.cancellation_reason)}}` : "";
         return `
 <div class="trade-card bot">
