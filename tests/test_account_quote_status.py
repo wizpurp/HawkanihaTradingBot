@@ -74,12 +74,12 @@ class AccountQuoteStatusTests(unittest.TestCase):
         self.assertTrue(result["validated"])
         self.assertEqual(result["market_data"]["status"], "INVALID QUOTE")
 
-    def test_entry_freshness_protection_still_rejects_old_last(self):
+    def test_entry_fresh_books_override_old_last(self):
         with patch.object(dashboard, "market_data_environment", return_value="PRODUCTION"):
             allowed, _ = dashboard.entry_quote_freshness(
                 {"require_realtime_entry_quotes": True, "max_entry_quote_age_seconds": 30}, self.quote,
-                {"price": 550, "spy_quote_timestamp": self.now.isoformat()})
-        self.assertFalse(allowed)
+                {"entry_underlying_book": self.quote})
+        self.assertTrue(allowed)
         self.assertEqual(dashboard.quote_execution_snapshot(self.quote)["price_source"], "LAST")
 
     def test_browser_render_and_refresh_failures_do_not_falsify_broker_status(self):

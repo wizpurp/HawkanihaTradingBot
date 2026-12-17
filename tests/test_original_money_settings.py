@@ -207,8 +207,8 @@ class OriginalMoneySettingsTest(unittest.TestCase):
             dashboard.process_pending_entry(config)
             return dashboard.get_pending_entry(), execute_entry_buy
 
-    def confirmed_execution(self, spy_age=0, option_age=0, ask=0.25, status="filled"):
-        config = self.create_pending_for_momentum(0.23, breakout_enabled=True)
+    def confirmed_execution(self, spy_age=0, option_age=0, ask=0.25, status="filled", spy=700, delay=0, malformed=False, direction="CALL", expired=False):
+        config = self.create_pending_for_momentum(0.23, direction=direction, breakout_enabled=True)
         config.update(bot_budget=30, maximum_position_cost_dollars=30,
                       require_realtime_entry_quotes=True, max_entry_quote_age_seconds=5)
         pending = dashboard.get_pending_entry()
@@ -216,11 +216,27 @@ class OriginalMoneySettingsTest(unittest.TestCase):
         pending["started_epoch"] = time.time() - 120
         dashboard.set_pending_entry(pending)
         symbol = pending["option_symbol"]
-        quotes = [
-            dict(symbol=symbol, bid=0.24, ask=0.25, trade_date=time.time() - 8),
-            dict(symbol="SPY", last=700, trade_date=time.time() - spy_age),
-            dict(symbol=symbol, last=ask, ask=ask, trade_date=time.time() - option_age),
-        ]
+        if direction == "PUT":
+            pending["market_context"].update(bullish_score=0, bearish_score=5, decision="BUY PUT")
+        if expired:
+            pending["expires_epoch"] = time.time()-1
+        pending["market_context"]["levels"] = dict(today_high=705, today_low=680)
+        dashboard.set_pending_entry(pending)
+        now = time.time()
+        def book(name, bid, ask, age):
+            return dict(symbol=name, bid=bid, ask=ask, last=ask, trade_date=now-120,
+                        bid_date=now-age, ask_date=now-age)
+        option = book(symbol, ask-.01, ask, option_age)
+        stock = book("SPY", spy-.01, spy+.01, spy_age)
+        pair = Mock(status_code=200)
+        pair.json.return_value = {"quotes": {"quote": [option, option if malformed else stock]}}
+        samples = [dict(price=n, volume=100) for n in range(675, 700)]
+        if direction == "PUT":
+            samples.reverse()
+        clock = [dashboard.market_now()]
+        def cap(qty):
+            clock[0] += dashboard.timedelta(seconds=delay)
+            return True, "", 0, 1
         response = Mock(status_code=200, text=json.dumps({"order": {"status": status, "avg_fill_price": ask}}))
         account = {"validated": True, "balances": {"entry_buying_power": 50}}
         with patch.multiple(dashboard, load_config=lambda: config, scanner_market_is_open=lambda: True,
@@ -228,25 +244,83 @@ class OriginalMoneySettingsTest(unittest.TestCase):
                             market_data_environment=lambda: "PRODUCTION", add_bot_reason=Mock(),
                             record_shadow_gate_state_from_pending=Mock(), log_bot_audit=Mock(),
                             update_opening_range_breakout_confirmation=Mock(return_value={
-                                "status": "PASS", "count": 2, "required": 2}),
+                                "status": "PASS", "count": 2, "required": 2, "level": 680 if direction == "CALL" else 700}),
                             sync_trade_limits_from_file=Mock(return_value=(0, 0)),
                             exit_recovery_block_reason=Mock(return_value=""),
-                            validate_buy_position_cap=Mock(return_value=(True, "", 0, 1)),
+                            validate_buy_position_cap=cap, market_now=lambda: clock[0],
                             resolve_actual_entry_price=Mock(return_value=(ask, "BROKER_COST_BASIS", "")),
                             clear_position_exit_state=Mock(), release_closed_exit=Mock(), log_trade=Mock()), \
                 patch.object(dashboard.BROKER, "account", return_value=account), \
-                patch.object(dashboard, "get_market_quote", side_effect=quotes) as fetch, \
-                patch.object(dashboard, "broker_request", return_value=response) as broker:
+                patch.object(dashboard, "get_market_quote", return_value=book(symbol, .24, .25, 0)), \
+                patch.dict(dashboard.BOT_STATE, samples=samples), \
+                patch.object(dashboard.BROKER, "request", side_effect=[pair, response]) as broker:
             self.assertTrue(dashboard.process_pending_entry(config))
             self.assertFalse(dashboard.process_pending_entry(config))
-            self.assertEqual([call.args[0] for call in fetch.call_args_list], [symbol, "SPY", symbol])
-        return broker, dashboard.load_pending_history_rows()[-1]
+            self.assertEqual(broker.call_args_list[0].args[1:], ("GET", "/markets/quotes"))
+            self.assertEqual(broker.call_args_list[0].kwargs["params"]["symbols"], "SPY," + symbol)
+            self.assertEqual(len(samples), 25)
+        orders = [c for c in broker.call_args_list if c.args[1] == "POST"]
+        return orders, dashboard.load_pending_history_rows()[-1]
+
+    def test_fresh_pair_blocks_reversal_fade_delay_and_duplicate(self):
+        for overrides, reason in [({"spy": 681}, "signal"), ({"spy": 678}, "breakout"),
+                                  ({"ask": .22}, "momentum"), ({"delay": 6}, "quote age"),
+                                  ({"expired": True}, "expired"), ({"malformed": True}, "duplicate quote")]:
+            with self.subTest(reason=reason):
+                orders, row = self.confirmed_execution(**overrides)
+                self.assertFalse(orders)
+                self.assertEqual(row["execution_status"], "BLOCKED")
+                self.assertIn(reason, row["execution_reason"])
+
+    def test_each_book_side_must_be_current_even_with_fresh_last(self):
+        now = dashboard.market_now()
+        stamp = now.timestamp()
+        config = dict(require_realtime_entry_quotes=True, max_entry_quote_age_seconds=5)
+        good = dict(bid=1, ask=1.1, last=1, trade_date=stamp, bid_date=stamp, ask_date=stamp)
+        with patch.object(dashboard, "market_now", return_value=now):
+            for side in ("bid", "ask"):
+                for value in (None, stamp+1, stamp-5.001, "bad"):
+                    bad = dict(good, **{side+"_date": value})
+                    for stock, option in [(good,bad), (bad,good)]:
+                        ok, reason = dashboard.entry_quote_freshness(config, option, {"entry_underlying_book": stock})
+                        self.assertFalse(ok)
+                        self.assertIn(side, reason)
+            for bad in [dict(good, bid=0), dict(good, ask=.9), dict(good, ask=float("nan")), dict(last=1,trade_date=stamp)]:
+                self.assertRaises(dashboard.EntryBlocked, dashboard.entry_book, config, bad, "option")
+            self.assertEqual(dashboard.entry_book(config, dict(good, ask_date=stamp-5), "SPY")[0], 1.05)
+
+    def test_put_rechecks_direction_and_opening_low(self):
+        orders, row = self.confirmed_execution(spy=670, direction="PUT")
+        self.assertEqual(len(orders), 1)
+        self.assertEqual(row["execution_status"], "FILLED")
+        orders, row = self.confirmed_execution(spy=702, direction="PUT")
+        self.assertFalse(orders)
+        self.assertIn("breakout", row["execution_reason"])
+
+    def test_stale_or_retreating_midpoint_cannot_keep_old_pass(self):
+        for age, price in [(9,.28), (0,.23)]:
+            config = self.create_pending_for_momentum(.23, breakout_enabled=True)
+            config.update(require_realtime_entry_quotes=True, max_entry_quote_age_seconds=5)
+            pending = dashboard.get_pending_entry()
+            pending.update(momentum_confirmed=True, momentum_status="PASS")
+            dashboard.set_pending_entry(pending)
+            now = time.time()
+            quote = dict(symbol=pending["option_symbol"], bid=price, ask=price, bid_date=now,
+                         ask_date=now-age, last=.30, trade_date=now)
+            with patch.multiple(dashboard, scanner_market_is_open=lambda: True, option_market_is_open=lambda: True,
+                                get_market_quote=lambda symbol: quote, record_shadow_gate_state_from_pending=Mock(),
+                                update_opening_range_breakout_confirmation=Mock(return_value={
+                                    "status":"PASS","count":2,"required":2,"level":680})), \
+                    patch.object(dashboard,"execute_entry_buy") as buy:
+                dashboard.process_pending_entry(config)
+                buy.assert_not_called()
+                self.assertFalse(dashboard.get_pending_entry()["momentum_confirmed"])
 
     def test_confirmed_refresh_reaches_mock_broker_once(self):
         broker, row = self.confirmed_execution()
-        broker.assert_called_once()
-        self.assertEqual(broker.call_args.args, ("POST", "/accounts/{account}/orders"))
-        order = broker.call_args.kwargs["data"]
+        self.assertEqual(len(broker), 1)
+        self.assertEqual(broker[0].args[1:], ("POST", "/accounts/{account}/orders"))
+        order = broker[0].kwargs["data"]
         self.assertEqual((order["side"], order["quantity"], order["option_symbol"]),
                          ("buy_to_open", "1", row["option_symbol"]))
         self.assertEqual(row["execution_status"], "FILLED")
@@ -257,14 +331,14 @@ class OriginalMoneySettingsTest(unittest.TestCase):
                                   ({"ask": 0.31}, "maximum position cost")]:
             with self.subTest(reason=reason):
                 broker, row = self.confirmed_execution(**overrides)
-                broker.assert_not_called()
+                self.assertFalse(broker)
                 self.assertEqual(row["execution_status"], "BLOCKED")
                 self.assertIn(reason, row["execution_reason"])
 
     def test_confirmation_is_not_broker_acceptance(self):
         for status, expected in [("rejected", "REJECTED"), ("accepted", "SUBMITTED"), ("unexpected", "UNKNOWN")]:
             broker, row = self.confirmed_execution(status=status)
-            broker.assert_called_once()
+            self.assertEqual(len(broker), 1)
             self.assertEqual(row["execution_status"], expected)
 
     def test_pending_momentum_097_to_101_passes(self):

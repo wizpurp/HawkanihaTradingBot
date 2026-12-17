@@ -77,12 +77,16 @@ class StrategyResearchUITests(unittest.TestCase):
         self.assertNotIn("limit", trades.call_args.kwargs)
         order.assert_not_called()
 
-    def test_layout_order_and_collapsed_debug_are_preserved(self):
+    def test_layout_order_and_tabbed_debug_are_preserved(self):
         source = Path(dashboard.__file__).read_text(encoding="utf-8")
         self.assertLess(source.index("<h2>HUMAN VS BOT"), source.index("<h2>STRATEGY RESEARCH"))
         self.assertLess(source.index("<h2>STRATEGY RESEARCH"), source.index("<h2>Status"))
-        self.assertIn('<details><summary><strong>Advanced Debug — Tournament Decisions', source)
-        self.assertIn('<details><summary><strong>Advanced Debug — Momentum Candidate Transitions', source)
+        self.assertIn('id="desk-tabs"', source)
+        self.assertIn('data-view="sim"', source)
+        self.assertIn('data-view="events"', source)
+        self.assertIn('<details open><summary><strong>Decision details', source)
+        self.assertIn('<details open><summary><strong>Advanced Debug — Momentum Candidate Transitions', source)
+        self.assertIn('<details class="compact-raw-table">', source)
         self.assertIn('id="tournament-decisions-raw-body"', source)
         self.assertIn('reporting.research_html', source)
 

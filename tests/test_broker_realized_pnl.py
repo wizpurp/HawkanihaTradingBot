@@ -106,7 +106,8 @@ class BrokerRealizedPnlTest(unittest.TestCase):
 
     def test_enabled_guard_accepts_fresh_quotes_and_rejects_unknown_age(self):
         quote = {"last": .51, "trade_date": datetime.now(dashboard.MARKET_TZ).isoformat()}
-        context = {"price": 768, "spy_quote_timestamp": quote["trade_date"]}
+        quote.update(bid=.50, ask=.52, bid_date=quote["trade_date"], ask_date=quote["trade_date"])
+        context = {"entry_underlying_book": quote}
         config = {"require_realtime_entry_quotes": True}
         self.assertTrue(dashboard.entry_quote_freshness(config, quote, context)[0])
         self.assertFalse(dashboard.entry_quote_freshness(config, {}, context)[0])

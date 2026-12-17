@@ -1339,7 +1339,7 @@ def recover_shadow_research_on_startup():
     return changed
 
 
-def submit_and_parse_option_order(option_symbol, qty, action, label, tag=None):
+def submit_and_parse_option_order(option_symbol, qty, action, label, tag=None, *, entry_guard=None):
     recovery_block = exit_recovery_block_reason()
     if recovery_block:
         print(f"{label} ORDER BLOCKED:", recovery_block)
@@ -1356,7 +1356,13 @@ def submit_and_parse_option_order(option_symbol, qty, action, label, tag=None):
             add_bot_reason(f"{label} BUY skipped: {reason}; Current: {current_total}; Maximum: {max_open_contracts}")
             return False, reason, 0, text
 
-    status, text = submit_option_order(option_symbol, qty, action, tag=tag) if tag else submit_option_order(option_symbol, qty, action)
+    options = {"tag": tag} if tag else {}
+    if entry_guard is not None:
+        options["entry_guard"] = entry_guard
+    try:
+        status, text = submit_option_order(option_symbol, qty, action, **options)
+    except EntryBlocked as error:
+        return False, str(error), 0, str(error)
     print(f"{label} ORDER STATUS:", status)
     print(f"{label} ORDER RESPONSE:", text)
     ok, order_status = parse_order_response(status, text, label)
@@ -1371,7 +1377,11 @@ def broker_session(function):
     return guarded
 
 
-def broker_request(method, path, **kwargs):
+class EntryBlocked(Exception):
+    """Final local validation refused an order before any POST."""
+
+
+def broker_request(method, path, *, entry_guard=None, **kwargs):
     with BROKER_OPERATION_LOCK:
         request_config = load_config()
         connection = resolve_connection(request_config)
@@ -1381,6 +1391,8 @@ def broker_request(method, path, **kwargs):
                 raise BrokerConnectionError(recovery_block)
         if method == "POST" and kwargs.get("data", {}).get("side") in ("buy", "buy_to_open") and not BROKER.account(connection)["validated"]:
             raise BrokerConnectionError("Broker account is not validated; order not submitted")
+        if entry_guard is not None:
+            entry_guard(request_config)
         try:
             response = BROKER.request(connection, method, path, **kwargs)
         except BrokerConnectionError:
@@ -1829,7 +1841,7 @@ def select_entry_contract(config, decision, strict_call, strict_put):
     return select_closest_contract_within_budget(config.get("symbol", "SPY"), side, maximum_position_cost_dollars, contracts)
 
 
-def submit_option_order(option_symbol, qty, action="buy_to_open", tag=None):
+def submit_option_order(option_symbol, qty, action="buy_to_open", tag=None, *, entry_guard=None):
     config = load_config()
     underlying = config["symbol"]
 
@@ -1849,7 +1861,8 @@ def submit_option_order(option_symbol, qty, action="buy_to_open", tag=None):
     r = broker_request("POST",
         "/accounts/{account}/orders",
         headers=headers(),
-        data=data
+        data=data,
+        **({"entry_guard": entry_guard} if entry_guard is not None else {})
     )
     elapsed_ms = int((time.perf_counter() - started_at) * 1000)
     with BOT_LOCK:
@@ -2094,23 +2107,66 @@ def market_data_environment():
         return "UNKNOWN"
 
 
-def entry_quote_freshness(config, contract, context):
-    environment = market_data_environment()
-    if not config.get("require_realtime_entry_quotes", False):
-        return True, "Freshness guard disabled"
-    if environment == "SANDBOX_DELAYED" and config.get("allow_delayed_sandbox_entries", False):
-        return True, "Delayed sandbox research override enabled"
+def strict_entry_quotes(config):
+    if not config.get("require_realtime_entry_quotes"):
+        return False
+    return not (config.get("allow_delayed_sandbox_entries") and market_data_environment() == "SANDBOX_DELAYED")
+
+
+def entry_book(config, quote, label):
+    """Both sides contribute to a midpoint. LAST never dates a bid or ask."""
+    if not isinstance(quote, dict):
+        raise EntryBlocked(f"{label} quote unavailable")
     limit = max(1, min(3600, safe_float(config.get("max_entry_quote_age_seconds"), 30)))
-    ages = {
-        "option": quote_execution_snapshot(contract)["quote_age_seconds"],
-        "SPY": market_context_spy_snapshot(context)["quote_age_seconds"],
-    }
-    for label, age in ages.items():
-        if age in (None, "") or not math.isfinite(float(age)) or float(age) < 0:
-            return False, f"ENTRY blocked: {label} quote timestamp unavailable/invalid ({environment})"
-        if float(age) > limit:
-            return False, f"ENTRY blocked: {label} quote age {float(age):.1f}s exceeds {limit:g}s ({environment})"
+    now = market_now()
+    prices, times = {}, []
+    for side in ("bid", "ask"):
+        price, status = strict_quote_price(quote.get(side))
+        if status != "OK":
+            raise EntryBlocked(f"{label} {side} price {status}")
+        timestamp = broker_timestamp(quote.get(side + "_date"))
+        if timestamp is None or timestamp > now:
+            raise EntryBlocked(f"{label} {side} timestamp missing, invalid or future")
+        age = (now - timestamp).total_seconds()
+        if age > limit:
+            raise EntryBlocked(f"{label} quote age {age:.3f}s exceeds {limit:g}s ({side})")
+        times.append(timestamp)
+        prices[side] = price
+    if prices["ask"] < prices["bid"]:
+        raise EntryBlocked(f"{label} crossed bid/ask")
+    midpoint = (prices["ask"] + prices["bid"]) / 2
+    if not math.isfinite(midpoint):
+        raise EntryBlocked(f"{label} invalid midpoint")
+    return midpoint, min(times)
+
+
+def entry_quote_freshness(config, contract, context):
+    if not strict_entry_quotes(config):
+        return True, "Freshness guard disabled or delayed research override"
+    try:
+        entry_book(config, contract, "option")
+        entry_book(config, context.get("entry_underlying_book"), "SPY")
+    except EntryBlocked as error:
+        return False, f"ENTRY blocked: {error}"
     return True, "Entry quotes fresh"
+
+
+def entry_quote_pair(symbol, option_symbol):
+    """One broker round trip. Never assume response order or mix in cached fields."""
+    try:
+        response = broker_request("GET", "/markets/quotes",
+                                  params={"symbols": f"{symbol},{option_symbol}"}, headers=headers())
+        if response.status_code != 200:
+            raise EntryBlocked(f"quote refresh HTTP {response.status_code}")
+        rows = response.json()["quotes"]["quote"]
+        if not isinstance(rows, list) or len(rows) != 2 or not all(isinstance(r, dict) for r in rows):
+            raise EntryBlocked("incomplete quote pair")
+        books = {row["symbol"]: row for row in rows}
+        if len(books) != 2:
+            raise EntryBlocked("duplicate quote")
+        return books[symbol], books[option_symbol]
+    except (KeyError, TypeError, ValueError, BrokerConnectionError) as error:
+        raise EntryBlocked("missing or invalid quote pair") from error
 
 
 def exit_trigger_diagnostics(quote, spy_price, hard_stop_price, trailing_stop_price, effective_stop_price):
@@ -4629,7 +4685,7 @@ def log_direction_safety_result(prefix, decision, market_context):
     return result
 
 
-def build_market_context(config, positions=None):
+def build_market_context(config, positions=None, *, entry_sample=None, entry_structure=None):
     s = config["strategy"]
     e = config["entry_rules"]
     symbol = config.get("symbol", "SPY")
@@ -4637,6 +4693,9 @@ def build_market_context(config, positions=None):
     with BOT_LOCK:
         samples = list(BOT_STATE["samples"])
 
+    if entry_sample is not None:
+        # Re-score a private copy. Do not change the scanner cadence or sample history.
+        samples = (samples + [entry_sample])[-500:]
     prices = [sample["price"] for sample in samples]
     volumes = [sample["volume"] for sample in samples if sample["volume"] is not None]
     current_price = prices[-1] if prices else None
@@ -4741,7 +4800,8 @@ def build_market_context(config, positions=None):
         opening_direction = "BEARISH"
         bullish_score, bearish_score = add_score(reasons, "bearish", f"Red ticks {bearish_percent:.0f}%", bullish_score, bearish_score)
 
-    structure = build_real_market_structure(symbol, get_market_quote(symbol), current_price, config)
+    structure = entry_structure if entry_structure is not None else build_real_market_structure(
+        symbol, get_market_quote(symbol), current_price, config)
     levels = structure["levels"]
 
     level_distances = {
@@ -5889,7 +5949,7 @@ def entry_funds_check(config, contract, contracts, reference_price):
 
 
 @broker_session
-def execute_entry_buy(config, decision, side, contract, contracts, reference_price, market_context, label="ENTRY", outcome=None):
+def execute_entry_buy(config, decision, side, contract, contracts, reference_price, market_context, label="ENTRY", outcome=None, pending=None):
     def blocked(reason):
         if outcome is not None:
             outcome.update(execution_status="BLOCKED", execution_reason=reason)
@@ -5920,25 +5980,54 @@ def execute_entry_buy(config, decision, side, contract, contracts, reference_pri
             f"selected={safety['selected_direction']} winner={safety['winning_direction']}"
         )
 
-    if label == "MOMENTUM ENTRY" and current_config.get("require_realtime_entry_quotes"):
+    guarded = strict_entry_quotes(current_config)
+    if guarded:
         underlying = current_config.get("symbol", "SPY")
-        underlying_quote = get_market_quote(underlying) or {}
-        snapshot = quote_execution_snapshot(underlying_quote)
-        price = valid_price(snapshot["selected_price"])
-        if (underlying_quote.get("symbol") != underlying or not price or not math.isfinite(price)
-                or (snapshot["quote_age_seconds"] or 0) < 0):
-            return blocked("ENTRY blocked: invalid underlying quote refresh")
-        market_context = dict(market_context, price=price, spy_quote_timestamp=snapshot["quote_timestamp"],
-                              spy_quote_age_seconds=snapshot["quote_age_seconds"])
-        option = get_market_quote(contract["symbol"]) or {}
-        ask = valid_price(option.get("ask"))
-        if option.get("symbol") != contract["symbol"] or not ask or not math.isfinite(ask):
-            return blocked("ENTRY blocked: invalid locked option quote refresh")
+        if underlying != config.get("symbol", "SPY") or (pending and pending.get("underlying") != underlying):
+            return blocked("ENTRY blocked: underlying changed")
+        if pending and pending.get("option_symbol") != contract.get("symbol"):
+            return blocked("ENTRY blocked: locked contract changed")
+        if not option_symbol_matches_direction(contract.get("symbol"), side):
+            return blocked("ENTRY blocked: locked contract direction mismatch")
+        try:
+            stock, option = entry_quote_pair(underlying, contract["symbol"])
+            price, stamp = entry_book(current_config, stock, underlying)
+            midpoint, option_stamp = entry_book(current_config, option, "option")
+        except EntryBlocked as error:
+            return blocked(f"ENTRY blocked: {error}")
+        if option.get("underlying") and option["underlying"] != underlying:
+            return blocked("ENTRY blocked: wrong option underlying")
         contract = option
-        if option_position_cost(ask, contracts) > current_config.get("maximum_position_cost_dollars", 100):
+        if option_position_cost(float(option["ask"]), contracts) > current_config.get("maximum_position_cost_dollars", 100):
             return blocked("ENTRY blocked: refreshed ask exceeds maximum position cost")
+        if pending and current_config.get("option_momentum_confirmation_enabled", True):
+            target = strict_quote_price(pending.get("confirmation_price"))[0]
+            if target is None or midpoint < target:
+                return blocked("ENTRY blocked: refreshed option momentum below target")
+        if pending and current_config.get("two_candle_or_confirmation_enabled", True):
+            level = strict_quote_price(pending.get("breakout_level"))[0]
+            if level is None or (price <= level if side == "CALL" else price >= level):
+                return blocked("ENTRY blocked: refreshed underlying no longer beyond breakout")
+        # Use the scanner's existing levels, not additional slow historical requests.
+        levels = market_context.get("levels") or {}
+        if not all(levels.get(k) is not None for k in ("today_high", "today_low")):
+            return blocked("ENTRY blocked: missing scanner levels")
+        structure = dict(levels=levels, data_source=market_context.get("market_structure_source"),
+                         market_date=market_context.get("market_date"),
+                         last_updated=market_context.get("market_structure_last_updated"))
+        sample = dict(price=price, volume=strict_quote_price(stock.get("volume"))[0])
+        updated = build_market_context(current_config, entry_sample=sample, entry_structure=structure)
+        refreshed, reasons = decide_surfer_action(current_config, [], updated)
+        market_context = dict(updated, decision=refreshed, decision_reasons=reasons, entry_underlying_book=stock,
+                              spy_quote_timestamp=stamp.isoformat(), spy_quote_age_seconds=(market_now()-stamp).total_seconds())
+        if refreshed != decision or refreshed != f"BUY {side}":
+            return blocked(f"ENTRY blocked: refreshed {underlying} signal {refreshed}, expected {decision}")
+        reference_price = max(reference_price, midpoint)
 
     entry_diagnostics = entry_execution_diagnostics(market_context, contract)
+    if guarded:
+        entry_diagnostics.update(EntryOptionQuoteTimestamp=option_stamp.isoformat(),
+                                 EntryOptionQuoteAgeSeconds=(market_now()-option_stamp).total_seconds())
     fresh, freshness_reason = entry_quote_freshness(current_config, contract, market_context)
     if not fresh:
         return blocked(freshness_reason)
@@ -5951,11 +6040,26 @@ def execute_entry_buy(config, decision, side, contract, contracts, reference_pri
         fresh, freshness_reason = entry_quote_freshness(current_config, contract, market_context)
         if not fresh:
             return blocked(freshness_reason)
+
+    def final_guard(latest):
+        if (not latest.get("bot_enabled") or not latest.get("auto_entries_enabled")
+                or not latest.get("require_realtime_entry_quotes")
+                or latest.get("symbol", "SPY") != underlying
+                or latest.get("broker_selection_version", 0) != current_config.get("broker_selection_version", 0)):
+            raise EntryBlocked("entry settings changed before submission")
+        if not option_market_is_open():
+            raise EntryBlocked("options market closed before submission")
+        if pending and not time.time() < safe_float(pending.get("expires_epoch"), 0):
+            raise EntryBlocked("confirmation expired before submission")
+        _, stock_time = entry_book(latest, stock, underlying)
+        _, option_time = entry_book(latest, contract, "option")
+        now = market_now()
+        entry_diagnostics.update(EntrySpyQuoteAgeSeconds=(now-stock_time).total_seconds(),
+                                 EntryOptionQuoteAgeSeconds=(now-option_time).total_seconds())
+
     ok, order_status, status, text = submit_and_parse_option_order(
-        contract["symbol"],
-        contracts,
-        "buy_to_open",
-        label
+        contract["symbol"], contracts, "buy_to_open", label,
+        **({"entry_guard": final_guard} if guarded else {})
     )
     order_id = extract_order_id(text)
 
@@ -6101,6 +6205,19 @@ def try_surfer_entry(config, positions, market_context, call, put):
         log_bot_audit("DO NOTHING", decision, config.get("symbol", ""), market_context, config, skip_reason="no eligible contract")
         return
 
+    if strict_entry_quotes(config) and (config.get("option_momentum_confirmation_enabled", True)
+                                        or config.get("two_candle_or_confirmation_enabled", True)):
+        locked = contract.get("symbol")
+        contract = get_market_quote(locked) if locked else None
+        try:
+            entry_book(config, contract, "option")
+            if contract.get("symbol") != locked:
+                raise EntryBlocked("wrong option symbol")
+        except EntryBlocked as error:
+            add_bot_reason(f"ENTRY skipped: {error}")
+            log_bot_audit("SKIP", decision, config.get("symbol", ""), market_context, config,
+                          option_symbol=locked, skip_reason=str(error))
+            return
     ask = get_option_trade_price(contract)
     if ask is None:
         add_bot_reason(f"BUDGET CHECK skipped {side}: no option price")
@@ -6221,8 +6338,6 @@ def process_pending_entry(config):
         log_bot_audit("SKIP", decision, config.get("symbol", ""), market_context, config, option_symbol=option_symbol, skip_reason="pending entry cancelled: options market closed")
         return True
 
-    quote = get_market_quote(option_symbol)
-    current_price, current_price_source = get_option_confirmation_price(quote)
     pending["momentum_timeout_seconds"] = int(pending.get("momentum_timeout_seconds") or config.get("confirmation_timeout_seconds", 60))
     pending["maximum_allowed_drawdown_percent"] = max(0.0, min(50.0, safe_float(
         pending.get("maximum_allowed_drawdown_percent", config.get("pre_confirmation_max_drawdown_percent", 5.0)),
@@ -6235,14 +6350,32 @@ def process_pending_entry(config):
         "level": None,
         "reason": "two-candle opening-range confirmation disabled"
     }
+    # Get the option after the bar request, which may take seconds.
+    quote = get_market_quote(option_symbol)
+    guarded = strict_entry_quotes(config)
+    if guarded and momentum_enabled:
+        # Do not carry an earlier pass across a missing or retreating price.
+        pending["momentum_status"] = "WAITING"
+    quote_reason = "option quote unavailable"
+    if guarded:
+        try:
+            current_price, _ = entry_book(config, quote, "option")
+            if quote.get("symbol") != option_symbol:
+                raise EntryBlocked("wrong option symbol")
+            current_price_source = "MIDPOINT"
+        except EntryBlocked as error:
+            current_price, current_price_source = None, "NONE"
+            quote_reason = str(error)
+    else:
+        current_price, current_price_source = get_option_confirmation_price(quote)
     pending = update_pending_confirmation_calculations(pending, current_price, current_price_source, breakout)
 
     if current_price is None:
         if time.time() >= float(pending.get("expires_epoch") or 0):
             pending["active"] = False
             pending["status"] = "CANCELLED"
-            pending["reason"] = "momentum confirmation timeout expired"
-            pending["final_cancellation_trigger"] = "momentum confirmation timeout expired"
+            pending["reason"] = f"momentum confirmation timeout expired: {quote_reason}" if guarded else "momentum confirmation timeout expired"
+            pending["final_cancellation_trigger"] = pending["reason"]
             if pending.get("momentum_status") != "PASS":
                 pending["momentum_status"] = "FAIL"
                 pending["momentum_confirmed"] = False
@@ -6252,11 +6385,11 @@ def process_pending_entry(config):
             set_pending_entry(pending)
             record_shadow_gate_state_from_pending(config, pending)
             upsert_pending_history(pending, final_status="CANCELLED", cancellation_reason=pending["reason"])
-            add_bot_reason("PENDING BUY cancelled: momentum confirmation timeout expired with no option quote")
+            add_bot_reason(f"PENDING BUY cancelled: {pending['reason']}")
             log_bot_audit("SKIP", decision, config.get("symbol", ""), market_context, config, option_symbol=option_symbol, current_price=current_price, skip_reason="pending entry cancelled: momentum confirmation timeout expired")
             return True
         pending["status"] = "WAITING FOR MOMENTUM" if pending.get("momentum_status") != "PASS" else "WAITING FOR BREAKOUT"
-        pending["reason"] = "option quote unavailable"
+        pending["reason"] = quote_reason
         set_pending_entry(pending)
         record_shadow_gate_state_from_pending(config, pending)
         upsert_pending_history(pending, final_status="WAITING")
@@ -6339,7 +6472,7 @@ def process_pending_entry(config):
         outcome = {"execution_status": "UNKNOWN", "execution_reason": "No verified order response"}
         try:
             execute_entry_buy(config, decision, side, entry_contract, contracts, current_price,
-                              market_context, label="MOMENTUM ENTRY", outcome=outcome)
+                              market_context, label="MOMENTUM ENTRY", outcome=outcome, pending=pending)
         finally:
             pending.update(outcome)
             set_pending_entry(pending)
