@@ -7067,6 +7067,13 @@ def api_bot_state():
     with BOT_LOCK:
         pending_entry = refresh_pending_time_remaining(dict(BOT_STATE.get("pending_entry") or default_pending_entry()))
         return jsonify({
+            "signal_limits": {
+                "signals": config.get("entry_rules", {}).get("minimum_signals", 3),
+                "confidence": config.get("minimum_confidence", 2),
+                "dominance": config.get("minimum_dominance_percent", 60),
+                "momentum": config.get("option_momentum_confirmation_enabled", True),
+                "breakout": config.get("two_candle_or_confirmation_enabled", True),
+            },
             "bullish_score": BOT_STATE["bullish_score"],
             "bearish_score": BOT_STATE["bearish_score"],
             "confidence": BOT_STATE["confidence"],
@@ -8059,7 +8066,7 @@ def render_strategy_research_cards(trades, settings, states):
                 position_text = 'Test position (excluded from performance)'
             else:
                 position_text = f'{position.get("direction", "")} | {position.get("option_symbol", "N/A")} | Qty: {position.get("contracts", "N/A")} | Entry: {fmt_trade_price(position.get("entry_price"))}'
-        cards.append(f'''<article class="tournament-decision-card">
+        cards.append(f'''<article class="tournament-decision-card" data-profile-id="{escape_html(profile_id)}">
 <h3>{title}</h3><p><strong>{description}</strong></p>
 <p>Momentum: {"ON" if momentum else "OFF"} · Opening-range confirmation: {"ON" if breakout else "OFF"}<br>
 Enabled: {"YES" if profile.get("enabled", True) else "NO"}</p>
@@ -9013,7 +9020,7 @@ def dashboard():
             row = tournament_settings[profile_id]
             mode = row.get("contract_selection_mode", "closest_within_budget")
             cards.append(f"""
-<div class="item tournament-profile-card">
+<div class="item tournament-profile-card" data-profile-id="{html_lib.escape(profile_id)}">
 <h3>{html_lib.escape(row.get("display_name", profile_id))}</h3>
 <input type="hidden" name="tournament__{profile_id}__display_name" value="{html_lib.escape(row.get("display_name", profile_id))}">
 Enabled: {tournament_checkbox(profile_id, row, "enabled")}<br>
@@ -9208,7 +9215,7 @@ Contracts: {tournament_input(profile_id, row, "contracts", minimum=1)}<br>
         cards = []
         for row in rows[:20]:
             cards.append(f"""
-<article class="candidate-transition-card">
+<article class="candidate-transition-card" data-profile-id="{escape_html(row.get("profile_id"))}">
 <div class="transition-header"><strong>{escape_html(row.get("profile_name") or row.get("profile_id") or "")}</strong><span>{escape_html(row.get("time") or "")}</span><span class="status-pill">{escape_html(row.get("status") or "N/A")}</span></div>
 <div class="transition-grid"><span>Direction</span><strong>{escape_html(row.get("old_direction") or "NONE")} &rarr; {escape_html(row.get("new_direction") or "NONE")}</strong><span>Option</span><strong>{escape_html(row.get("old_option") or "N/A")} &rarr; {escape_html(row.get("new_option") or "N/A")}</strong><span>Candidate Age</span><strong>{safe_float(row.get("candidate_age")):.1f}s</strong><span>Reason</span><strong>{escape_html(row.get("reason") or "None")}</strong></div>
 </article>
@@ -9231,7 +9238,7 @@ Contracts: {tournament_input(profile_id, row, "contracts", minimum=1)}<br>
 <small>{escape_html(trade.get("profile_id"))}</small>
 """
             rows.append(f"""
-<tr>
+<tr data-profile-id="{escape_html(trade.get("profile_id"))}">
 <td>{escape_html(trade.get("entry_time"))}</td>
 <td title="{escape_html(trade.get("profile_id"))}">{profile_label}</td>
 <td>{escape_html(trade.get("direction"))}</td>
@@ -9253,7 +9260,9 @@ Contracts: {tournament_input(profile_id, row, "contracts", minimum=1)}<br>
     html = f"""
 <html>
 <head>
+<meta charset="utf-8">
 <title>Trading Bot Dashboard</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <style>
 :root {{
     --history-panel-height: 400px;
@@ -9445,35 +9454,47 @@ button {{
     .decision-highlight .wide {{ grid-column: span 1; }}
 }}
 </style>
+<link rel="stylesheet" href="/static/desk.css">
 </head>
 <body>
 
 <h1>Trading Bot Dashboard</h1>
-<section class="card"><h2>Connected Broker Account</h2>
+<header id="desk" hidden>
+<div id="desk-status"></div>
+<nav id="desk-tabs" aria-label="Dashboard"></nav>
+<nav id="desk-pages" aria-label="Views"></nav>
+</header>
+<div id="desk-alert" role="status"></div>
+{render_pending_exit_panel()}
+<div class="card" data-view="overview">
+<h2>Current Decision</h2>
+<div id="desk-summary">Waiting for scanner data…</div>
+<details class="desk-log"><summary>Indicator breakdown and bot reasons</summary>
+<div class="item" id="bot-reason-log">{reason_log_html}</div></details>
+</div>
+<section class="card" data-view="account"><h2>Connected Broker Account</h2>
 <div id="account-refresh-status" role="status"></div>
 <div id="connected-account">Loading verified broker balances…</div></section>
 
-<section class="card">
+<section class="card" data-view="compare">
 <h2>HUMAN VS BOT</h2>
 <p>Completed trades · Original BOT includes execution anomalies in actual results.</p>
 <div id="human-bot-comparison">{render_human_bot_comparison(get_recent_trades(limit=None), config)}</div>
 </section>
-<section class="card">
+<section class="card" data-view="results">
 <h2>STRATEGY RESEARCH — SIMULATED</h2>
 <p>A/B/C/D are virtual experiments, not broker fills. Each uses the baseline direction strategy with the confirmation filters shown below. Saved profile settings are shown; thresholds and risk settings can differ. Test trades are excluded. Results cover all recorded completed trades, not just the latest 50.</p>
 <div id="strategy-research-cards">{render_strategy_research_cards([tournament_trade_to_dict(trade) for trade in list_tournament_trades(path=TOURNAMENT_TRADES_FILE)], tournament_settings, bot_snapshot.get("tournament_state_by_profile") or {})}</div>
 </section>
 
-<div class="card">
+<div class="card" id="bot-status">
 <h2>Status</h2>
-Bot: <span class="{ "good" if bot_enabled else "bad" }">{ "ENABLED" if bot_enabled else "DISABLED" }</span><br>
-Broker Environment: <span id="broker-environment-label">UNKNOWN / awaiting account validation</span><br>
+<strong>{symbol} · {strategy_mode}</strong> Bot: <span class="{ "good" if bot_enabled else "bad" }">{ "ENABLED" if bot_enabled else "DISABLED" }</span><br>
+<span id="broker-environment-label">UNKNOWN / awaiting account validation</span><br>
 New Automatic Entries: <span class="{ "good" if config.get("auto_entries_enabled") else "bad" }">{ "ENABLED" if config.get("auto_entries_enabled") else "DISABLED" }</span><br>
-Strategy Mode: {strategy_mode}<br>
-Ticker: {symbol}
 </div>
 
-<div class="card">
+<div class="card" data-view="scan">
 <h2>SURFER Bot</h2>
 Today's Bot Trading Budget: {fmt_money(config.get("bot_budget", 100))}<br>
 Spent Today: <span id="bot-spent-today">{fmt_money(bot_snapshot["spent_today"])}</span><br>
@@ -9504,20 +9525,17 @@ Data Source: <span id="market-structure-source">{market_context.get("market_stru
 Market Date: <span id="market-date">{market_context.get("market_date", "")}</span><br>
 Last Updated: <span id="market-structure-last-updated">{market_context.get("market_structure_last_updated", "")}</span><br>
 <div class="item" id="market-structure">{level_rows}</div>
-<br>
-Bot Reason Log:<br>
-<div class="item" id="bot-reason-log">{reason_log_html}</div>
 </div>
 
-<div class="card">
+<div class="card" data-view="health">
 <details><summary><strong>Advanced Debug — Tournament Health</strong></summary>
 <h2>Tournament Health</h2>
 {render_tournament_health_panel(bot_snapshot.get("tournament_health"))}
 </details>
 </div>
 
-<div class="card">
-<details><summary><strong>Advanced Debug — Tournament Decisions &amp; Pipeline Counters</strong></summary>
+<div class="card" data-view="sim">
+<details open><summary><strong>Decision details</strong></summary>
 <h2>Tournament Decisions</h2>
 <div class="tournament-decision-grid" id="tournament-decision-cards">
 {render_tournament_decision_cards(bot_snapshot.get("tournament_decisions"))}
@@ -9586,18 +9604,20 @@ Bot Reason Log:<br>
 </details>
 </div>
 
-<div class="card">
-<details><summary><strong>Advanced Debug — Momentum Candidate Transitions</strong></summary>
-<h2>Bot B / Bot D Momentum Candidate Transitions (Last 20)</h2>
+<div class="card" data-view="events">
+<details open><summary><strong>Advanced Debug — Momentum Candidate Transitions</strong></summary>
+<p class="desk-empty" hidden></p>
+<h2>Candidate transitions · shared last 20</h2>
 <div class="history-panel candidate-transition-list" id="tournament-candidate-transitions">
 {render_tournament_candidate_transition_cards(bot_snapshot.get("tournament_state_by_profile"))}
 </div>
 </details>
 </div>
 
-<div class="card">
+<div class="card" data-view="virtual">
+<p class="desk-empty" hidden></p>
 <h2>TOURNAMENT TRADES — SIMULATED (not broker orders)</h2>
-<details class="item">
+<details class="item" id="sim-tools">
 <summary><strong>DEVELOPER TEST TOOLS</strong></summary>
 <br>
 <label>Test Profile:</label>
@@ -9642,7 +9662,7 @@ Bot Reason Log:<br>
 </div>
 </div>
 
-<div class="card">
+<div class="card" data-view="manual">
 <h2>MANUAL BROKER TOOLS</h2>
 <p>Manual broker tools do not control tournament direction.</p>
 <h3>Manual Contract Picker</h3>
@@ -9684,7 +9704,7 @@ Open Interest: <span id="open_interest">N/A</span>
 </form>
 </div>
 
-<div class="card">
+<div class="card" data-view="manual">
 <h2>Manual Controls</h2>
 <form method="POST" action="/manual-buy-call" style="display:inline;">
 <button type="submit">Auto Buy ATM CALL</button>
@@ -9699,7 +9719,7 @@ Open Interest: <span id="open_interest">N/A</span>
 </form>
 </div>
 
-<div class="card">
+<div class="card" data-view="market">
 <h2>Live Market</h2>
 """
 
@@ -9722,7 +9742,7 @@ Open Interest: <span id="open_interest">N/A</span>
     html += "</div>"
 
     html += """
-<div class="card">
+<div class="card" data-view="market">
 <h2>Selected ATM Options</h2>
 <div class="grid">
 """
@@ -9760,7 +9780,7 @@ Open Interest: {fmt_int(opt.get("open_interest"))}
 </div>
 </div>
 
-<div class="card">
+<div class="card" data-view="rules">
 <h2>Strategy Summary</h2>
 EMA Stack: {s.get("ema_fast")} / {s.get("ema_medium")} / {s.get("ema_slow")}<br>
 MA Stack: {s.get("ma_fast")} / {s.get("ma_medium")} / {s.get("ma_slow")}<br>
@@ -9772,7 +9792,7 @@ Trailing Stop: {s.get("trailing_stop_percent")}%<br>
 Direction Threshold: {s.get("direction_threshold_percent")}%<br>
 </div>
 
-<div class="card">
+<div class="card" data-view="rules">
 <h2>Entry Rules</h2>
 EMA Alignment: {e.get("ema_alignment")}<br>
 MACD Confirmation: {e.get("macd_confirmation")}<br>
@@ -9785,7 +9805,7 @@ Cooldown Minutes: {e.get("cooldown_minutes")}<br>
 Max Trades Per Day: {e.get("max_trades_per_day")}
 </div>
 
-<div class="card">
+<div class="card" data-view="health">
 <h2>Bot Health</h2>
 <div class="grid">
 <div class="item"><div class="label">Status</div><div class="value good" id="health-engine-status">{ "🟢 Bot Running" if bot_health["engine_running"] else "🔴 Bot Stopped" }</div></div>
@@ -9800,7 +9820,7 @@ Max Trades Per Day: {e.get("max_trades_per_day")}
 </div>
 </div>
 
-<div class="card">
+<div class="card" data-view="positions">
 <h2>Position Monitor</h2>
 <div id="position-monitor-warning">{ '<div class="warning">🚨 DESYNC</div>' if bot_health["warning"] else '' }</div>
 <div class="grid">
@@ -9813,7 +9833,7 @@ Max Trades Per Day: {e.get("max_trades_per_day")}
 </div>
 </div>
 
-{render_pending_exit_panel()}<div class="card">
+<div class="card" data-view="exits">
 <h2>Exit Monitor</h2>
 <div class="grid">
 <div class="item"><div class="label">Entry</div><div class="value" id="exit-entry">{fmt_money(bot_health["entry_price"])}</div></div>
@@ -9837,7 +9857,7 @@ Max Trades Per Day: {e.get("max_trades_per_day")}
 </div>
 </div>
 
-<div class="card">
+<div class="card" data-view="health">
 <h2>Performance</h2>
 <div class="grid">
 <div class="item"><div class="label">Average Quote Request</div><div class="value" id="perf-average-quote">{fmt_int(developer_diagnostics["average_quote_latency_ms"])} ms</div></div>
@@ -9847,7 +9867,7 @@ Max Trades Per Day: {e.get("max_trades_per_day")}
 </div>
 </div>
 
-<div class="card">
+<div class="card" data-view="health">
 <h2>Decision Timer</h2>
 <div class="grid">
 <div class="item"><div class="label">Market Scan</div><div class="value" id="timer-market-scan">{fmt_int(developer_diagnostics["market_scan_ms"])} ms</div></div>
@@ -9858,7 +9878,7 @@ Max Trades Per Day: {e.get("max_trades_per_day")}
 </div>
 </div>
 
-<div class="card">
+<div class="card" data-view="positions">
 <h2>Current Position</h2>
 <div id="current-position-content">
 
@@ -9912,21 +9932,7 @@ Status: OPEN
 """
 
     html += f"""
-<div class="card">
-<h2>Current Decision</h2>
-Market State: {escape_html(bot_snapshot["market_state"])}<br>
-Bullish Score: {bot_snapshot["bullish_score"]} / 10<br>
-Bearish Score: {bot_snapshot["bearish_score"]} / 10<br>
-Confidence: {bot_snapshot["confidence"]} / 10<br>
-Dominance: {float(bot_snapshot.get("dominance_percent") or 0):.1f}%<br>
-Current Signal: {escape_html(bot_snapshot["current_signal"])}<br>
-Last Bot Action: {escape_html(bot_snapshot["last_action"])}<br>
-<br>
-Bot Reason Log:<br>
-<div class="item">{reason_log_html}</div>
-</div>
-
-<div class="card">
+<div class="card" data-view="shadow">
 <h2>Shadow Research</h2>
 <button type="button" id="shadow-refresh-toggle" onclick="toggleShadowAutoRefresh()">Pause Shadow Auto-Refresh</button>
 <span style="margin-left:10px;">Last Shadow UI Update: <span id="shadow-last-ui-update">N/A</span></span>
@@ -9936,14 +9942,14 @@ Bot Reason Log:<br>
 </div>
 </div>
 
-<div class="card">
+<div class="card" data-view="pending">
 <h2>Pending Entry (LIVE)</h2>
 <div id="pending-entry-live-content">
 {render_current_pending_entry(bot_snapshot.get("pending_entry"))}
 </div>
 </div>
 
-<div class="card">
+<div class="card" data-view="entries">
 <h2>Pending Entry History (Last <input type="number" form="settings-form" name="pending_entry_history_limit" value="{pending_history_limit}" min="1" max="500" style="width:70px;">)</h2>
 <form method="POST" action="/clear-pending-entry-history" style="display:inline;">
 <button type="submit" class="red">Clear Pending History</button>
@@ -9959,7 +9965,7 @@ Bot Reason Log:<br>
 """
 
     html += f"""
-<div class="card">
+<div class="card" data-view="totals">
 <h2>ORIGINAL BOT &amp; HUMAN — Account Details and Trade History</h2>
 <div class="performance-grid">
 {render_performance_panel("HUMAN", trade_performance["HUMAN"], bot_trades_limit)}
@@ -9970,7 +9976,7 @@ Bot Reason Log:<br>
 
     visible_trades = enrich_trade_rows(get_trade_history_trades(limit=trade_history_limit))
     html += """
-<div class="card">
+<div class="card" data-view="trades">
 """
     html += f"""
 <h2>Trade History (Last <input type="number" form="settings-form" name="trade_history_limit" value="{trade_history_limit}" min="1" max="500" style="width:70px;">)</h2>
@@ -9998,7 +10004,7 @@ Bot Reason Log:<br>
 """
 
     html += f"""
-<div class="card">
+<div class="card" data-view="audit">
 <h2>Bot Audit (Last <input type="number" form="settings-form" name="bot_audit_limit" value="{bot_audit_limit}" min="1" max="500" style="width:70px;">)</h2>
 <form method="POST" action="/clear-bot-audit-view" style="display:inline;">
 <button type="submit" class="red">Clear Bot Audit</button>
@@ -10014,11 +10020,13 @@ Bot Reason Log:<br>
 """
 
     html += f"""
-<div class="card">
+<div class="card" data-view="settings">
 <h2>Settings</h2>
 
 <form method="POST" action="/save-settings" id="settings-form">
 
+<nav id="setting-tabs" aria-label="Settings"></nav>
+<section data-setting="General">
 <h3>General</h3>
 <h4>Market Data / Entry Freshness</h4>
 Execution Anomaly Threshold (%):
@@ -10107,6 +10115,8 @@ Strategy Mode:
 <option value="TSUNAMI" {selected("TSUNAMI", strategy_mode)}>TSUNAMI</option>
 </select><br>
 
+</section>
+<section data-setting="History">
 <h3>History Panels</h3>
 
 Use Global History Limit:
@@ -10117,6 +10127,8 @@ Global History Limit:
 
 If global limit is enabled, Pending Entry History, Bot Trades, Trade History, and Bot Audit use this same value. Disable it to use the per-panel Last inputs above.<br>
 
+</section>
+<section data-setting="Indicators">
 <h3>Indicators</h3>
 
 EMA Fast:
@@ -10146,6 +10158,8 @@ Use VWAP:
 Use Volume:
 <input type="checkbox" name="use_volume" {checked(s.get("use_volume"))}><br>
 
+</section>
+<section data-setting="Entry rules">
 <h3>Entry Rules</h3>
 
 <div style="border:1px solid #666; padding:10px; margin:10px 0;">
@@ -10200,6 +10214,8 @@ Cooldown Minutes:
 Max Trades Per Day:
 <input type="number" name="max_trades_per_day" value="{e.get("max_trades_per_day")}"><br>
 
+</section>
+<section data-setting="Risk & timing">
 <h3>Risk</h3>
 
 Hard Stop %:
@@ -10225,8 +10241,11 @@ Direction Threshold %:
 Bot Scan Every Seconds:
 <input type="number" name="interval_seconds" value="{config.get("scanner", {}).get("interval_seconds", 60)}"><br><br>
 
+</section>
+<section data-setting="Simulations">
 <h2>TOURNAMENT PROFILE SETTINGS</h2>
 <p>These settings are separate from the original live bot settings. Tournament profiles are decision-only and do not submit Tradier orders.</p>
+<nav id="profile-tabs" aria-label="Simulation settings"></nav>
 <div class="grid">
 {render_tournament_profile_settings()}
 </div>
@@ -10243,6 +10262,7 @@ Copy Mode:
 <button type="submit" formaction="/api/tournament/settings/copy" formmethod="POST" name="source_profile_id" value="BOT_C_TWO_CANDLE_OR">Copy Bot C Settings to All</button>
 <button type="submit" formaction="/api/tournament/settings/copy" formmethod="POST" name="source_profile_id" value="BOT_D_COMBINED">Copy Bot D Settings to All</button>
 <br><br>
+</section>
 
 <button type="submit">Save Settings</button>
 
@@ -10720,7 +10740,7 @@ function renderTournamentCandidateTransitions(stateByProfile) {{
     for (const profileId of ["BOT_B_MOMENTUM", "BOT_D_COMBINED"]) {{
         const state = stateByProfile[profileId] || {{}};
         for (const row of (state.candidate_transitions || [])) {{
-            rows.push(row);
+            rows.push({{...row, profile_id: profileId}});
         }}
     }}
     rows.sort((a, b) => Number(b.time || 0) - Number(a.time || 0));
@@ -10730,7 +10750,7 @@ function renderTournamentCandidateTransitions(stateByProfile) {{
         return;
     }}
     el.innerHTML = latest.map((row) => `
-<article class="candidate-transition-card">
+<article data-profile-id="${{escapeHtml(row.profile_id)}}" class="candidate-transition-card">
 <div class="transition-header"><strong>${{escapeHtml(row.profile_name || row.profile_id || "")}}</strong><span>${{escapeHtml(row.time || "")}}</span><span class="status-pill">${{escapeHtml(row.status || "N/A")}}</span></div>
 <div class="transition-grid"><span>Direction</span><strong>${{escapeHtml(row.old_direction || "NONE")}} &rarr; ${{escapeHtml(row.new_direction || "NONE")}}</strong><span>Option</span><strong>${{escapeHtml(row.old_option || "N/A")}} &rarr; ${{escapeHtml(row.new_option || "N/A")}}</strong><span>Candidate Age</span><strong>${{Number(row.candidate_age || 0).toFixed(1)}}s</strong><span>Reason</span><strong>${{escapeHtml(row.reason || "None")}}</strong></div>
 </article>`).join("");
@@ -10761,7 +10781,7 @@ function renderTournamentTrades(trades) {{
         return;
     }}
     el.innerHTML = trades.map((trade) => `
-<tr>
+<tr data-profile-id="${{escapeHtml(trade.profile_id)}}">
 <td>${{escapeHtml(trade.entry_time || "")}}</td>
 <td title="${{escapeHtml(trade.profile_id || "")}}"><strong>${{escapeHtml(trade.profile_display_name || "")}}</strong><br><small>${{escapeHtml(trade.profile_id || "")}}</small></td>
 <td>${{escapeHtml(trade.direction || "")}}</td>
@@ -10855,6 +10875,7 @@ async function deleteTournamentPipelineProofTrades() {{
 
 async function updateBotState() {{
     const data = await getJson("/api/bot-state");
+    window.hawkDesk?.update(data);
     setText("bot-spent-today", fmtMoney(data.spent_today));
     setText("bot-budget-remaining", fmtMoney(data.budget_remaining));
     setText("bot-next-call-cost", fmtMoney(data.next_call_cost));
@@ -11099,6 +11120,7 @@ document.addEventListener("DOMContentLoaded", async () => {{
 }});
 </script>
 
+<script charset="utf-8" src="/static/desk.js"></script>
 </body>
 </html>
 """
