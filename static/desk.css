@@ -1,0 +1,52 @@
+[hidden] { display:none !important }
+body.tabbed {
+    margin:0 auto; padding:0 2.5vw 28px; max-width:1440px;
+    background:#10151c; color:#ecf1f6; font:15px/1.46 system-ui,sans-serif;
+    font-variant-numeric:tabular-nums; overflow-wrap:anywhere;
+}
+.tabbed h1,.tabbed #bot-status :is(h2,br),.one-sim .compact-raw-table,
+.one-sim #sim-tools,.one-sim [data-view=sim] > details > :is(summary,h2),
+.one-sim [data-view=results] > :is(h2,p),.one-sim .final-decision-grid,
+.one-sim .tournament-decision-card > .final-decision-section:has(.final-decision-grid) { display:none }
+.tabbed .card { background:#19212b; border-color:#344150; margin:12px 0; overflow:auto }
+.tabbed .item,.tabbed .tournament-decision-card { background:#121922 }
+.tabbed h2 { margin:0 0 12px; font-size:19px }
+.tabbed summary { cursor:pointer }
+#desk { position:sticky; top:0; z-index:10; background:#10151c; padding:10px 0 6px }
+#bot-status { padding:0; border:0; margin:0 0 8px; color:#c0ccdb; font-size:13px; background:transparent }
+#bot-status strong,#bot-status span { display:inline-block; margin-right:14px }
+#desk nav,#setting-tabs,#profile-tabs { display:flex; flex-wrap:wrap; gap:4px }
+#desk-tabs { border-bottom:1px solid #394758 }
+#desk button,#setting-tabs button,#profile-tabs button {
+    color:#bdcad9; background:transparent; padding:9px 13px; margin:0; font:600 14px system-ui;
+}
+#desk-tabs button { background:#1c2633; border-radius:8px 8px 0 0; border-top:3px solid transparent }
+#desk-tabs button[aria-pressed=true] { background:#283b4c; color:white; border-color:#5ee2b4 }
+#desk-pages,#setting-tabs,#profile-tabs { padding:8px 0 2px }
+#desk-pages button[aria-pressed=true],#setting-tabs button[aria-pressed=true],#profile-tabs button[aria-pressed=true] { color:#7af0ca; background:#183c38 }
+#desk button:hover,#setting-tabs button:hover,#profile-tabs button:hover { background:#324553; color:white }
+#desk-context,#desk-alert:not(:empty) { color:#ffd18c; font-size:14px }
+.tabbed .desk-headline { font-size:clamp(20px,3vw,30px); font-weight:650 }
+.desk-meta,.desk-checks span { color:#b6c5d6 }
+.desk-meta { margin:3px 0 14px }
+.desk-checks h3 { font-size:15px; color:#90ceff; margin:12px 0 4px }
+.desk-checks > div { display:grid; grid-template-columns:1fr 1fr 72px; gap:6px; padding:7px 0; border-bottom:1px solid #354250 }
+.desk-checks b { text-align:right }
+.desk-checks .wait { color:#ffd18c }
+.desk-action { border-left:3px solid #70dfbc; padding:8px 12px; background:#11212a }
+.desk-log { margin-top:10px }
+.desk-log .item { max-height:38vh; overflow:auto }
+.one-sim .tournament-decision-grid,.tabbed [data-setting=Simulations] .grid { grid-template-columns:minmax(0,1fr) }
+.one-sim .tournament-section-grid { grid-template-columns:repeat(auto-fit,minmax(min(260px,100%),1fr)) }
+.tabbed [data-setting] { max-height:55vh; overflow:auto; margin-bottom:10px; scroll-padding:12px }
+.tabbed [data-setting] input,.tabbed [data-setting] select { max-width:90% }
+.tabbed .history-panel { max-height:52vh }
+.tabbed .card:not([data-view]) { border:2px solid #ff9a80 }
+@media(max-width:740px) {
+    #desk button,#setting-tabs button,#profile-tabs button { padding:7px 8px; font-size:13px }
+    #desk { position:static }
+    .tabbed .grid,.tabbed .performance-grid { grid-template-columns: minmax(0,1fr) }
+    .tabbed .card { padding:10px }
+    .desk-checks > div { font-size:13px; grid-template-columns:1fr 1fr 55px }
+    .tabbed .kv-grid { grid-template-columns:1fr 1fr }
+}
