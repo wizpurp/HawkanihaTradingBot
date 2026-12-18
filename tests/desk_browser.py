@@ -67,12 +67,16 @@ def run():
         assert visible('#desk-summary') and not visible('#settings-form')
         page.evaluate("""() => {
           window.hawkDesk.update({bullish_score:4,bearish_score:1,confidence:3,dominance_percent:80,
+            entry_preview:{symbol:"SPY",limit:30,quantity:1,max_age:5,scan_age:6,locked:"CALL",preference:"CALL",
+              CALL:{symbol:"SPYTEST",strike:502,expiration:"2026-12-18",age:.4,cost:27,fresh:true,fits:true},
+              PUT:{symbol:"SPYTESTPUT",strike:498,expiration:"2026-12-18",age:8,cost:24,fresh:false,fits:true}},
             signal_limits:{signals:2,confidence:4,dominance:60,momentum:true,breakout:true},
             pending_entry:{active:true,direction:'CALL',option_symbol:'SPYTEST',time_remaining_seconds:73,
                 momentum_status:'PASS',current_momentum_gain_percent:1.2,required_confirmation_percent:1,current_breakout_candle:1,required_breakout_candles:2}});
         }""")
         summary = page.inner_text('#desk-summary')
         assert all(s in summary for s in ['3/4', '1/2','SPYTEST','73s']), summary
+        assert all(s in summary for s in ["CALL · Locked", "SPYTESTPUT", "$27.00", "8.00s · Stale", "0.40s · Fresh"]), summary
         assert "Â" not in summary
         if os.getenv('DESK_SCREENSHOT'):
             page.screenshot(path='/tmp/desk.png')

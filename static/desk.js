@@ -153,6 +153,50 @@
         put(box, 'div', headline, 'desk-headline');
         put(box, 'p', [data.market_state, 'Last tick ' + (data.last_tick || '—'), 'Budget left ' + fmtMoney(data.budget_remaining),
             'Trades today ' + (data.trades_today ?? '—')].join('   ·   '), 'desk-meta');
+        const preview = data.entry_preview;
+        if (preview) {
+            const panel = put(box,'section','','desk-preview');
+            if (preview.message) {
+                put(panel,'div',preview.message,'desk-meta');
+            } else {
+                const sides = ['CALL','PUT'];
+                const caption = preview.symbol + ' · ' + preview.quantity + ' contract' +
+                    (preview.quantity === 1 ? '' : 's') + ' · ' + fmtMoney(preview.limit) +
+                    ' available under bot limits · scan ' + preview.scan_age + 's ago';
+                put(panel,'div',caption,'desk-meta');
+                const table = put(panel,'table','');
+                table.setAttribute('aria-label','Potential purchases');
+                const row = (label, render) => {
+                    const tr = put(table,'tr','');
+                    put(tr,'th',label).scope = 'row';
+                    for (const side of sides) {
+                        const cell = put(tr,'td','');
+                        render(cell, preview[side], side);
+                    }
+                };
+                row('Contract', (cell, item, side) => {
+                    const locked = preview.locked === side;
+                    const preferred = preview.preference === side;
+                    put(cell,'strong',side + (locked ? ' · Locked' : preferred ? ' · Signal' : ''),
+                        preferred ? 'good' : '');
+                    put(cell,'small', item?.symbol || (item === null ? 'No match in budget' : 'Chain unavailable'));
+                });
+                row('Strike / expiry', (cell, item) => {
+                    cell.textContent = item ? fmtMoney(item.strike) + ' · ' + (item.expiration || '—') : '—';
+                });
+                row('Cost at ask', (cell, item) => {
+                    cell.textContent = item?.cost == null ? '—' : fmtMoney(item.cost) + (item.fits ? ' · In budget' : ' · Over budget');
+                    if (item?.fits === false) cell.className = 'wait';
+                });
+                row('Quote age', (cell, item) => {
+                    cell.textContent = !item ? '—' : item.age == null ? 'Unverified' :
+                        item.age.toFixed(2) + 's · ' + (item.fresh ? 'Fresh' : 'Stale');
+                    if (item) cell.className = item.fresh ? 'good' : 'wait';
+                });
+                put(panel,'small','Older bid/ask age · ' + preview.max_age +
+                    's limit. Estimates can change. Locked means selected. Purchase still pending.');
+            }
+        }
         function checks(title, rows) {
             const block = put(box,'section','','desk-checks');
             put(block,'h3',title + '  ·  ' + rows.filter(r => r[2]).length + '/' + rows.length);

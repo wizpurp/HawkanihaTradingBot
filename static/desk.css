@@ -50,3 +50,20 @@ body.tabbed {
     .desk-checks > div { font-size:13px; grid-template-columns:1fr 1fr 55px }
     .tabbed .kv-grid { grid-template-columns:1fr 1fr }
 }
+.desk-preview { background:#101922; padding:10px 14px; border-radius:9px; font-size:14px }
+.desk-preview .desk-meta { margin:0 0 5px }
+.desk-preview table { width:100%; table-layout:fixed; text-align:left; border-collapse:collapse }
+.desk-preview :is(th,td) { border-top:1px solid #2f4052; padding:4px 0 }
+.desk-preview th { color:#b6c5d6; font-weight:500; width:23% }
+.desk-preview small { display:block; color:#b6c5d6 }
+.desk-preview .wait { color:#ffd18c }
+@media(min-width:1000px) {
+    #desk-summary:has(.desk-preview table) { display:flow-root }
+    .desk-preview:has(table) { float:right; width:48%; margin:10px 0 10px 3%; box-sizing:border-box }
+    #desk-summary:has(.desk-preview table) .desk-checks { width:49% }
+    #desk-summary .desk-action { clear:both }
+}
+@media(max-width:600px) {
+    .desk-preview { padding:8px; font-size:12px }
+    .desk-preview td { padding-left:5px }
+}

@@ -1768,7 +1768,71 @@ def get_option_chain(symbol, expiration):
         return []
 
 
-def select_atm_contract(symbol, side):
+def preview_key(config):
+    return (config.get("symbol", "SPY"), config.get("broker_selection_version", 0),
+            config.get("mode"), config.get("contract_selection_mode", "strict_atm"),
+            config.get("maximum_position_cost_dollars", 100), config.get("contracts", 1))
+
+
+def preview_contract(contract, expiration):
+    # Keep only the fields needed to display this scan. No broker calls.
+    if not contract:
+        return None
+    return {**{key: contract.get(key) for key in
+               ("symbol", "strike", "bid", "ask", "bid_date", "ask_date")}, "expiration": expiration}
+
+
+def closest_in_budget(matching, price, cap, quantity):
+    for contract in sorted(matching, key=lambda row: abs(float(row["strike"]) - price)):
+        ask = get_option_trade_price(contract)
+        if ask is not None and option_position_cost(ask, quantity) <= cap:
+            return contract
+    return None
+
+
+def preview_side(row, quantity, limit, now, max_age):
+    if not row:
+        return None
+    ask = strict_quote_price(row.get("ask"))[0]
+    bid = strict_quote_price(row.get("bid"))[0]
+    cost = option_position_cost(ask, quantity) if ask else None
+    stamps = [broker_timestamp(row.get(key)) for key in ("bid_date", "ask_date")]
+    valid = ask and bid and bid <= ask and all(t and t <= now for t in stamps)
+    age = (now - min(stamps)).total_seconds() if valid else None
+    return dict(symbol=row.get("symbol"), strike=row.get("strike"), expiration=row.get("expiration"),
+                cost=cost, fits=cost <= limit if cost is not None else None,
+                age=age, fresh=age is not None and age <= max_age)
+
+
+def decision_preview(config, scan, pending, remaining, signal, is_open):
+    now = market_now()
+    if not is_open:
+        return {"message": "Market closed · waiting for the next scan"}
+    if config.get("strategy_mode") != "SURFER" or config.get("asset_type", "option") != "option":
+        return {"message": "Preview available for SURFER options"}
+    if not scan or scan["key"] != preview_key(config) or scan["day"] != now.date():
+        return {"message": "Waiting for an entry scan"}
+    quantity = int(config.get("contracts", 1))
+    limit = min(float(config.get("maximum_position_cost_dollars", 100)), remaining)
+    max_age = max(1, min(3600, safe_float(config.get("max_entry_quote_age_seconds"), 30)))
+    locked = pending.get("direction") if pending.get("active") else None
+    result = dict(limit=limit, quantity=quantity, max_age=max_age, locked=locked,
+                  scan_age=max(0, int((now-scan["at"]).total_seconds())),
+                  preference=locked or signal, symbol=config.get("symbol", "SPY"))
+    for side in ("CALL", "PUT"):
+        if side not in scan and side != locked:
+            continue
+        row = scan.get(side)
+        if side == locked:
+            contract = pending.get("contract") or {}
+            book = pending.get("preview_book") if "preview_book" in pending else contract
+            row = dict(book or {}, symbol=pending.get("option_symbol"), strike=contract.get("strike"),
+                       expiration=contract.get("expiration") or contract.get("expiration_date"))
+        result[side] = preview_side(row, quantity, limit, now, max_age)
+    return result
+
+
+def select_atm_contract(symbol, side, *, preview=None, config=None):
     if not scanner_market_is_open():
         return None
     quote = get_market_quote(symbol)
@@ -1792,6 +1856,13 @@ def select_atm_contract(symbol, side):
     selected = min(matching, key=lambda o: abs(float(o["strike"]) - price))
     selected["expiration"] = expiration
     selected["underlying_price"] = price
+    if preview is not None:
+        candidate = selected
+        if config.get("contract_selection_mode") == "closest_within_budget":
+            cap = float(config.get("maximum_position_cost_dollars", 100))
+            quantity = int(config.get("contracts", 1))
+            candidate = closest_in_budget(matching, price, cap, quantity)
+        preview[side] = preview_contract(candidate, expiration)
     return selected
 
 
@@ -1811,16 +1882,11 @@ def select_closest_contract_within_budget(symbol, side, maximum_position_cost_do
     chain = get_option_chain(symbol, expiration)
     option_type = "call" if side == "CALL" else "put"
     matching = [o for o in chain if o.get("option_type") == option_type]
-    matching.sort(key=lambda o: abs(float(o["strike"]) - price))
-
-    for contract in matching:
-        ask = get_option_trade_price(contract)
-        if ask is not None and option_position_cost(ask, contracts) <= maximum_position_cost_dollars:
-            contract["expiration"] = expiration
-            contract["underlying_price"] = price
-            return contract
-
-    return None
+    contract = closest_in_budget(matching, price, maximum_position_cost_dollars, contracts)
+    if contract:
+        contract["expiration"] = expiration
+        contract["underlying_price"] = price
+    return contract
 
 
 def select_entry_contract(config, decision, strict_call, strict_put):
@@ -5902,7 +5968,7 @@ def format_indicator_breakdown(reasons):
     return lines, bullish_score, bearish_score
 
 
-def update_bot_signal_state(signal, call_cost=None, put_cost=None):
+def update_bot_signal_state(signal, call_cost=None, put_cost=None, preview=None):
     signal = normalize_signal(signal)
     with BOT_LOCK:
         BOT_STATE["bullish_score"] = signal.get("bullish_score", 0)
@@ -5912,6 +5978,7 @@ def update_bot_signal_state(signal, call_cost=None, put_cost=None):
         BOT_STATE["bullish_percent"] = signal.get("bullish_percent", signal.get("green_percent", 0))
         BOT_STATE["bearish_percent"] = signal.get("bearish_percent", signal.get("red_percent", 0))
         BOT_STATE["current_signal"] = signal.get("current_signal", "NONE")
+        BOT_STATE["entry_preview"] = preview
         BOT_STATE["next_call_cost"] = call_cost
         BOT_STATE["next_put_cost"] = put_cost
         BOT_STATE["market_state"] = signal.get("market_state", "UNKNOWN")
@@ -6356,6 +6423,8 @@ def process_pending_entry(config):
     if guarded and momentum_enabled:
         # Do not carry an earlier pass across a missing or retreating price.
         pending["momentum_status"] = "WAITING"
+    pending["preview_book"] = (preview_contract(quote, None)
+                               if isinstance(quote, dict) and quote.get("symbol") == option_symbol else None)
     quote_reason = "option quote unavailable"
     if guarded:
         try:
@@ -6945,9 +7014,12 @@ def surfer_bot_tick(allow_entry=True):
 
     call = None
     put = None
+    preview = None
     if allow_entry:
-        call = select_atm_contract(symbol, "CALL")
-        put = select_atm_contract(symbol, "PUT")
+        now = market_now()
+        preview = dict(key=preview_key(config), day=now.date(), at=now)
+        call = select_atm_contract(symbol, "CALL", preview=preview, config=config)
+        put = select_atm_contract(symbol, "PUT", preview=preview, config=config)
         call_price = get_option_trade_price(call)
         put_price = get_option_trade_price(put)
         contracts = int(config.get("contracts", 1))
@@ -6966,7 +7038,7 @@ def surfer_bot_tick(allow_entry=True):
     spy_quote_diagnostics = quote_execution_snapshot(quote)
     signal["spy_quote_timestamp"] = spy_quote_diagnostics.get("quote_timestamp", "")
     signal["spy_quote_age_seconds"] = spy_quote_diagnostics.get("quote_age_seconds", "")
-    update_bot_signal_state(signal, call_cost, put_cost)
+    update_bot_signal_state(signal, call_cost, put_cost, preview)
     try:
         update_shadow_research(signal, call, put, price)
     except Exception as error:
@@ -7190,6 +7262,7 @@ def api_orders():
 @app.route("/api/bot-state")
 def api_bot_state():
     config = load_config()
+    preview_open = option_market_is_open()
     sync_trade_limits_from_file(config)
     pending_history_limit = history_limit(config, "pending_entry_limit")
     bot_trades_limit = history_limit(config, "bot_trades_limit")
@@ -7200,6 +7273,8 @@ def api_bot_state():
     with BOT_LOCK:
         pending_entry = refresh_pending_time_remaining(dict(BOT_STATE.get("pending_entry") or default_pending_entry()))
         return jsonify({
+            "entry_preview": decision_preview(config, BOT_STATE.get("entry_preview"), pending_entry,
+                                              BOT_STATE["budget_remaining"], BOT_STATE["current_signal"], preview_open),
             "signal_limits": {
                 "signals": config.get("entry_rules", {}).get("minimum_signals", 3),
                 "confidence": config.get("minimum_confidence", 2),
