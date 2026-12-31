@@ -96,6 +96,7 @@ TOKEN = os.getenv("TRADIER_TOKEN", "")
 ACCOUNT = os.getenv("TRADIER_ACCOUNT", "")
 BASE_URL = os.getenv("TRADIER_BASE_URL", "https://sandbox.tradier.com/v1")
 BROKER = BrokerGateway()
+BROKER_NAMES = {"tradier": "Tradier", "webull": "Webull"}
 BROKER_OPERATION_LOCK = threading.RLock()
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_HISTORY_LIMIT = 20
@@ -120,6 +121,7 @@ EXIT_ORDER_LOOKUP_LIMIT = 1000
 EXIT_ORDER_LOOKUP_MAX_PAGES = 5
 EXIT_RECONCILE_INTERVAL_SECONDS = 5
 EXIT_ORDER_CLOCK_SKEW_SECONDS = 120
+WEBULL_EXIT_CANCEL_SECONDS = 5
 # "No such order" needs several complete broker lists after the order had time to appear.
 EXIT_ABSENCE_SETTLE_SECONDS = 30
 EXIT_ABSENCE_CONFIRMATIONS = 3
@@ -415,6 +417,7 @@ def load_config():
     # New automatic entries are a separate, opt-in switch. bot_enabled must stay on for
     # exit management of open positions; this flag only controls opening new ones.
     config.setdefault("auto_entries_enabled", False)
+    config.setdefault("broker", "tradier")
     config.setdefault("broker_environment", legacy_environment())
     config["mode"] = config["broker_environment"]
     config.setdefault("require_realtime_entry_quotes", False)
@@ -1339,7 +1342,7 @@ def recover_shadow_research_on_startup():
     return changed
 
 
-def submit_and_parse_option_order(option_symbol, qty, action, label, tag=None, *, entry_guard=None):
+def submit_and_parse_option_order(option_symbol, qty, action, label, tag=None, *, entry_guard=None, limit_price=None):
     recovery_block = exit_recovery_block_reason()
     if recovery_block:
         print(f"{label} ORDER BLOCKED:", recovery_block)
@@ -1359,6 +1362,8 @@ def submit_and_parse_option_order(option_symbol, qty, action, label, tag=None, *
     options = {"tag": tag} if tag else {}
     if entry_guard is not None:
         options["entry_guard"] = entry_guard
+    if limit_price is not None:
+        options["limit_price"] = limit_price
     try:
         status, text = submit_option_order(option_symbol, qty, action, **options)
     except EntryBlocked as error:
@@ -1393,6 +1398,9 @@ def broker_request(method, path, *, entry_guard=None, **kwargs):
             raise BrokerConnectionError("Broker account is not validated; order not submitted")
         if entry_guard is not None:
             entry_guard(request_config)
+            if connection.broker == "webull":
+                # Webull previews the order first, so check again right before the POST.
+                kwargs["before_submit"] = lambda: entry_guard(load_config())
         try:
             response = BROKER.request(connection, method, path, **kwargs)
         except BrokerConnectionError:
@@ -1484,6 +1492,13 @@ def render_connected_account(status):
     }
     balances = status.get("balances", {})
     metrics = {label: fmt_trade_price(balances.get(key)) for label, key in fields.items()}
+    if status.get("broker"):
+        metrics["Broker"] = BROKER_NAMES.get(status["broker"], status["broker"])
+    if status.get("options_permission"):
+        metrics["Options Permission"] = {
+            "CONFIRMED": "CONFIRMED by an option position or fill",
+            "DENIED": "DENIED by Webull: options trading is not open on this account",
+        }.get(status["options_permission"], "UNKNOWN: Webull's API does not report it; check the Webull app")
     metrics.update({"Account Connection": status.get("connection_status", "N/A"),
                     "Balance Status": "STALE / UNVERIFIED" if status.get("stale") else "CURRENT",
                     "Last Successful Balance Update": status.get("last_success") or "N/A",
@@ -1586,6 +1601,11 @@ def validate_buy_position_cap(qty):
     max_open_contracts = clamp_int(config.get("max_open_contracts", 1), 1, 5, 1)
     live_positions = get_position()
     current_total = total_option_contracts(live_positions)
+    if config.get("broker") == "webull" and live_positions is None:
+        with BOT_LOCK:
+            confirmed = str(BOT_STATE.get("last_position_status", "")).startswith("OK")
+        if not confirmed:
+            return False, "Webull positions could not be confirmed", current_total, max_open_contracts
 
     if current_total + int(qty) > max_open_contracts:
         return False, "Max Open Contracts reached", current_total, max_open_contracts
@@ -1907,7 +1927,7 @@ def select_entry_contract(config, decision, strict_call, strict_put):
     return select_closest_contract_within_budget(config.get("symbol", "SPY"), side, maximum_position_cost_dollars, contracts)
 
 
-def submit_option_order(option_symbol, qty, action="buy_to_open", tag=None, *, entry_guard=None):
+def submit_option_order(option_symbol, qty, action="buy_to_open", tag=None, *, entry_guard=None, limit_price=None):
     config = load_config()
     underlying = config["symbol"]
 
@@ -1920,6 +1940,10 @@ def submit_option_order(option_symbol, qty, action="buy_to_open", tag=None, *, e
         "type": "market",
         "duration": "day"
     }
+    if config.get("broker") == "webull":
+        data["type"] = "limit"  # Without a price here, webull_broker uses the current ask or bid.
+        if limit_price is not None:
+            data["price"] = limit_price
     if tag:
         data["tag"] = tag
 
@@ -2273,8 +2297,8 @@ def exit_execution_diagnostics(trigger_diagnostics, pre_exit_quote, spy_exit_pri
         "ExitOptionLast": pre_exit["last"] if pre_exit["last"] is not None else "",
         "ExitOptionQuoteTimestamp": pre_exit["quote_timestamp"],
         "ExitOptionQuoteAgeSeconds": pre_exit["quote_age_seconds"],
-        "ExitRequestedOrderType": "market",
-        "ExitRequestedOrderPrice": "",
+        "ExitRequestedOrderType": order_execution.get("order_type") or "market",
+        "ExitRequestedOrderPrice": order_execution.get("requested_price") or "",
         "ExitBrokerOrderStatus": order_execution.get("order_status", ""),
         "ExitBrokerFillPrice": fill_price if fill_price is not None else "",
         "ExitBrokerFillTimestamp": order_execution.get("fill_timestamp", ""),
@@ -2574,7 +2598,7 @@ def process_exit_recovery(positions):
     def blocked(detail, count=0):
         update_exit_recovery(scope, count, now_epoch, (
             f"EXIT RECOVERY REQUIRED ({recovery.get('reason')}): {detail} New orders remain blocked; monitoring and "
-            f"reconciliation continue. ACTION: review open orders and positions for this account in Tradier."
+            f"reconciliation continue. ACTION: review open orders and positions for this account in {broker_name()}."
         ))
         return "BLOCKED"
 
@@ -2599,7 +2623,7 @@ def process_exit_recovery(positions):
     notes = rebuild_closed_exits_from_orders(orders, positions, scope)
     status = f"EXIT RECOVERY complete for this account: no working orders in {count} broker checks. Stops restart from entry unless restored."
     if notes:
-        status += f" Filled exit order(s) missing from the trade log: {', '.join(notes)}; record them from Tradier."
+        status += f" Filled exit order(s) missing from the trade log: {', '.join(notes)}; record them from {broker_name()}."
     with BOT_LOCK:
         current = BOT_STATE.get("exit_recovery")
         if current:
@@ -2993,7 +3017,16 @@ def exit_broker_scope(config=None):
         connection = resolve_connection(config if config is not None else load_config())
     except BrokerConnectionError:
         return None
-    return f"{connection.environment}:{hashlib.sha256(connection.account.encode()).hexdigest()[:16]}"
+    # Tradier scopes keep their original form so saved exit state still matches.
+    broker = "" if connection.broker == "tradier" else f"{connection.broker}-"
+    return f"{broker}{connection.environment}:{hashlib.sha256(connection.account.encode()).hexdigest()[:16]}"
+
+
+def broker_name():
+    try:
+        return BROKER_NAMES.get(load_config().get("broker"), "Tradier")
+    except Exception:
+        return "Tradier"
 
 
 def exit_order_key(scope, symbol):
@@ -3076,7 +3109,7 @@ def mark_exit_unresolved(record, code, detail, absent_checks=0):
     paused = "AUTOMATED RESUBMISSION PAUSED after operator confirmation. " if record.get("operator_hold") else ""
     message = (
         f"{paused}EXIT UNRESOLVED [{code}] {record['symbol']} qty {record['qty']:g}, tag {record.get('tag') or 'NONE'}: {detail} "
-        f"Duplicate exits stay blocked and reconciliation continues. ACTION: in Tradier, check this account's "
+        f"Duplicate exits stay blocked and reconciliation continues. ACTION: in {broker_name()}, check this account's "
         f"orders for a sell_to_close on {record['symbol']} and confirm whether it is working, filled or canceled."
     )
     if record.get("unresolved_code") != code:
@@ -3221,7 +3254,22 @@ def process_pending_exit(symbol, positions=None, initial_response="", retries=1)
     execution = fetch_broker_order_execution(record["order_id"], initial_response, retries=retries)
     if record.get("operator_hold") and not execution.get("order_status"):
         return advance_operator_hold(record, config)
+    if config.get("broker") == "webull" and execution.get("order_status") in ("open", "partially_filled"):
+        cancel_stale_limit_exit(record)
     return advance_identified_exit(record, execution, config)
+
+
+def cancel_stale_limit_exit(record):
+    """A Webull exit is a limit order that the market can move away from. Ask to cancel it;
+    once the broker confirms, the normal failed-exit path re-arms the stops and prices a new exit."""
+    now_epoch = time.time()
+    if now_epoch - max(record["submitted_epoch"], record.get("cancel_requested_epoch", 0)) < WEBULL_EXIT_CANCEL_SECONDS:
+        return
+    update_pending_exit(record, cancel_requested_epoch=now_epoch)
+    try:
+        broker_request("DELETE", "/accounts/{account}/orders/" + str(record["order_id"]), headers=headers())
+    except BrokerConnectionError as error:
+        add_bot_reason(f"{record['label']} cancel request for {record['order_id']} failed: {error}")
 
 
 def advance_identified_exit(record, execution, config):
@@ -3371,7 +3419,7 @@ def reconcile_unidentified_exit(record, positions, config):
 
     orders, error = fetch_broker_orders_for_reconciliation()
     if error:
-        return mark_exit_unresolved(record, "ORDER_LOOKUP_FAILED", f"Tradier order lookup failed ({error}).")
+        return mark_exit_unresolved(record, "ORDER_LOOKUP_FAILED", f"{broker_name()} order lookup failed ({error}).")
 
     tagged = [order for order in orders if str(order.get("tag") or "") == record["tag"]]
     if len(tagged) > 1:
@@ -3395,7 +3443,7 @@ def reconcile_unidentified_exit(record, positions, config):
         return mark_exit_unresolved(record, "POSSIBLE_MATCHING_ORDERS", f"{len(possible)} order(s) on this contract lack this intent's tag (ids: {ids}).")
 
     if market_now().date().isoformat() != record.get("intent_market_date"):
-        return mark_exit_unresolved(record, "OUTSIDE_ORDER_LIST_WINDOW", "Tradier's order list covers only today's session, so it cannot show this earlier intent.")
+        return mark_exit_unresolved(record, "OUTSIDE_ORDER_LIST_WINDOW", f"{broker_name()}'s order list covers only today's session, so it cannot show this earlier intent.")
 
     held = broker_position_quantity(symbol, positions)
     if held is None:
@@ -3443,7 +3491,7 @@ def manual_clear_evidence(record):
         if status and order_is_finished(status):
             return ("VERIFIED", f"broker order is {status}") if code else ("BLOCKED", self_resolving)
         if status:
-            return "BLOCKED", f"Broker reports order {order_id} is {status}. Cancel it in Tradier first; the bot will then finish this automatically."
+            return "BLOCKED", f"Broker reports order {order_id} is {status}. Cancel it in {broker_name()} first; the bot will then finish this automatically."
 
     orders, error = fetch_broker_orders_for_reconciliation()
     if error:
@@ -3451,7 +3499,7 @@ def manual_clear_evidence(record):
     live = live_related_orders(orders, record)
     if live:
         ids = ", ".join(str(order.get("id") or "no id") for order in live[:5])
-        return "BLOCKED", f"Broker shows a working sell on this contract (order {ids}). Cancel it in Tradier first or wait for it to finish."
+        return "BLOCKED", f"Broker shows a working sell on this contract (order {ids}). Cancel it in {broker_name()} first or wait for it to finish."
     tagged = [order for order in orders if record.get("tag") and str(order.get("tag") or "") == record.get("tag")]
     if not order_id and len(tagged) == 1 and code != "ORDER_MISMATCH":
         return "BLOCKED", self_resolving
@@ -3487,7 +3535,7 @@ def advance_operator_hold(record, config):
     update_pending_exit(record, last_reconcile_epoch=now_epoch)
     orders, error = fetch_broker_orders_for_reconciliation()
     if error:
-        return mark_exit_unresolved(record, "ORDER_LOOKUP_FAILED", f"Tradier order lookup failed ({error}).")
+        return mark_exit_unresolved(record, "ORDER_LOOKUP_FAILED", f"{broker_name()} order lookup failed ({error}).")
     return evaluate_operator_hold(record, orders, config)
 
 
@@ -3547,7 +3595,7 @@ def clear_stuck_exit_intent(intent_id, confirmation):
     return finish(True, (
         f"CLEARED {symbol} (tag {record.get('tag') or 'NONE'}): duplicate protection removed on your confirmation and broker evidence ({detail}). "
         f"No order was sent or canceled. The bot may exit any remaining position after the retry delay if a stop is hit. "
-        f"Any fills from this intent are NOT in the bot's trade log; record them from Tradier."
+        f"Any fills from this intent are NOT in the bot's trade log; record them from {broker_name()}."
     ))
 
 
@@ -3568,7 +3616,7 @@ def render_pending_exit_panel():
         else:
             action = f"""<form method="post" action="/resolve-exit-intent">
 <input type="hidden" name="intent_id" value="{escape_html(record.get("intent_id", ""))}">
-<label>I checked Tradier and no order for this exit is working. Type {symbol} to clear:
+<label>I checked {broker_name()} and no order for this exit is working. Type {symbol} to clear:
 <input type="text" name="confirm_symbol" required autocomplete="off"></label>
 <button type="submit">Clear exit intent</button>
 </form>"""
@@ -4627,7 +4675,7 @@ def build_real_market_structure(symbol, quote, current_price, config=None):
 
     return {
         "levels": levels,
-        "data_source": "Tradier daily/intraday bars",
+        "data_source": f"{broker_name()} daily/intraday bars",
         "market_date": today.isoformat(),
         "last_updated": now.strftime("%Y-%m-%d %H:%M:%S"),
         "completed_closes": tuple(bar["close"] for bar in completed_close_bars)
@@ -4668,7 +4716,7 @@ def empty_market_context(price=None):
         "opening_direction": "NEUTRAL",
         "tick_statistics": {"green_ticks": 0, "red_ticks": 0, "green_percent": 0, "red_percent": 0},
         "levels": levels,
-        "market_structure_source": "Tradier daily/intraday bars",
+        "market_structure_source": f"{broker_name()} daily/intraday bars",
         "market_date": market_now().date().isoformat(),
         "market_structure_last_updated": "",
         "completed_closes": (),
@@ -6126,7 +6174,8 @@ def execute_entry_buy(config, decision, side, contract, contracts, reference_pri
 
     ok, order_status, status, text = submit_and_parse_option_order(
         contract["symbol"], contracts, "buy_to_open", label,
-        **({"entry_guard": final_guard} if guarded else {})
+        **({"entry_guard": final_guard} if guarded else {}),
+        **({"limit_price": valid_price(contract.get("ask")) or reference_price} if current_config.get("broker") == "webull" else {})
     )
     order_id = extract_order_id(text)
 
@@ -6147,6 +6196,13 @@ def execute_entry_buy(config, decision, side, contract, contracts, reference_pri
                 outcome["execution_status"] = "FILLED"
             elif broker_status in ("canceled", "expired", "error"):
                 outcome.update(execution_status="UNKNOWN", execution_reason=broker_status)
+        if current_config.get("broker") == "webull":
+            # The unfilled part of a Webull limit buy is cancelled; record only what was bought.
+            filled_quantity = order_execution.get("filled_quantity") or 0
+            if 0 < filled_quantity < contracts:
+                contracts = int(filled_quantity)
+            entry_diagnostics.update(EntryRequestedOrderType="limit",
+                                     EntryRequestedOrderPrice=order_execution.get("requested_price", ""))
         fill_price = order_execution.get("fill_price")
         midpoint = valid_price(entry_diagnostics.get("EntryOptionMidpoint"))
         entry_diagnostics.update({
@@ -6195,7 +6251,8 @@ def execute_entry_buy(config, decision, side, contract, contracts, reference_pri
         return True
 
     if outcome is not None:
-        result = "BLOCKED" if status == 0 else "REJECTED" if order_status == "rejected" else "UNKNOWN"
+        result = ("BLOCKED" if status == 0 else "REJECTED" if order_status == "rejected"
+                  else "CANCELLED" if order_status == "canceled" else "UNKNOWN")
         outcome.update(execution_status=result, execution_reason=order_status or f"HTTP {status}")
     add_bot_reason(f"SIGNAL entry rejected or not accepted: {order_status}")
     skip_reason = order_status if order_status == "Max Open Contracts reached" else "entry rejected or not accepted"
@@ -7903,14 +7960,22 @@ def api_tournament_position_test_price():
 def save_settings():
     config = load_config()
     previous_environment = config.get("broker_environment", legacy_environment())
+    previous_broker = config.get("broker", "tradier")
+    selected_broker = request.form.get("broker", previous_broker)
+    if selected_broker not in BROKER_NAMES:
+        return "Select Tradier or Webull", 400
     selected_environment = request.form.get("mode", previous_environment)
     if selected_environment not in ("sandbox", "live"):
         return "Select sandbox or live", 400
-    switching = selected_environment != previous_environment
+    switching = (selected_broker, selected_environment) != (previous_broker, previous_environment)
     if switching:
         try:
             BROKER.assert_switch_safe(resolve_connection(config))
-            resolve_connection(dict(config, broker_environment=selected_environment))
+            target = resolve_connection(dict(config, broker=selected_broker, broker_environment=selected_environment))
+            if selected_broker == "webull" and not BROKER.account(target, force=True)["validated"]:
+                # Leaving a broker needs a working connection, so never select one that has none.
+                raise BrokerConnectionError("Cannot switch: the Webull account could not be validated. "
+                                            + str(BROKER.account(target).get("error") or ""))
         except BrokerConnectionError as error:
             return str(error), 400
     anomaly_threshold = safe_float(request.form.get("execution_anomaly_threshold_percent", config.get("execution_anomaly_threshold_percent", 15.0)), None)
@@ -7929,6 +7994,7 @@ def save_settings():
 
     config["symbol"] = custom_symbol if custom_symbol else symbol_choice
     config["mode"] = selected_environment
+    config["broker"] = selected_broker
     config["broker_environment"] = selected_environment
     config["asset_type"] = request.form.get("asset_type", "option")
     config["contracts"] = int(request.form.get("contracts", 1))
@@ -7996,7 +8062,7 @@ def save_settings():
         config["bot_enabled"] = False
         config["auto_entries_enabled"] = False
         config["broker_selection_version"] = config.get("broker_selection_version", 0) + 1
-        clear_pending_entry("CANCELLED", "broker environment changed")
+        clear_pending_entry("CANCELLED", "broker account changed")
         with BOT_LOCK:
             BOT_STATE["samples"] = []
             BOT_STATE["market_context"] = {}
@@ -8005,6 +8071,8 @@ def save_settings():
             BOT_STATE["historical_levels_symbol"] = None
             BOT_STATE["current_signal"] = "NONE"
     elif config.get("bot_enabled"):
+        if selected_broker == "webull" and selected_environment == "live":
+            return "Webull live orders are not enabled in this version; the bot can run on Webull sandbox only", 400
         try:
             if not BROKER.account(resolve_connection(config))["validated"]:
                 return "Validate the selected account before enabling the bot", 400
@@ -10288,12 +10356,18 @@ Minimum Confidence:
 Minimum Dominance %:
 <input type="number" name="minimum_dominance_percent" min="50" max="100" value="{config.get("minimum_dominance_percent", 60)}"><br>
 
+Broker:
+<select name="broker">
+<option value="tradier" {selected("tradier", config.get("broker", "tradier"))}>Tradier</option>
+<option value="webull" {selected("webull", config.get("broker", "tradier"))}>Webull (sandbox orders only)</option>
+</select><br>
+
 Broker Environment (matching credentials required):
 <select name="mode">
 <option value="sandbox" {selected("sandbox", mode)}>Sandbox</option>
 <option value="live" {selected("live", mode)}>Live</option>
 </select><br>
-<small>Switching disables auto-entry. After account validation, explicitly enable the bot and save again. Switching requires no open broker positions or pending orders. Tournament balances remain SIMULATED.</small><br>
+<small>Switching broker or environment disables auto-entry. After account validation, explicitly enable the bot and save again. Switching requires no open broker positions or pending orders. Tournament balances remain SIMULATED.</small><br>
 
 Ticker:
 <select name="symbol_choice">

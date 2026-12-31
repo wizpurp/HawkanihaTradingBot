@@ -1,99 +1,84 @@
-# HawkBot — Webull connection preparation
+# HawkBot on Webull
 
-This branch adds a standalone, read-only Webull diagnostic and an offline
-single-leg option order payload builder. The existing Tradier execution,
-dashboard, configuration, data and strategy are unchanged. Nothing on this
-branch submits an order or enables Webull trading.
+Webull can be selected in Settings next to Tradier. Tradier stays the default,
+and its orders, saved exit state and settings are unchanged.
 
-## Account setup
+**Status: tested only against mocked responses built from Webull's documentation
+and the real SDK 3.1.4. Nothing has run against a real Webull account, sandbox
+or live.** Webull live orders are switched off in code
+(`LIVE_ORDERS_ENABLED` in `webull_broker.py`), and Settings refuses to enable
+the bot on Webull live.
 
-1. Complete the pending bank verification and confirm the intended Webull
-   account has long-call/long-put permissions. Verify the cash account
-   separately from the margin account.
-2. Webull lists a minimum net account value of $100 for its API application
-   and reviews eligibility. Confirm approval before connecting.
-3. In Webull's Developer Console, create API credentials after approval.
-   Keep the App Key, App Secret, verification codes and token files private.
-   Configure the broker's IP allowlist for the intended server if applicable.
-4. Obtain the required market data entitlements. The OpenAPI data
-   subscription is separate from the mobile/desktop quote subscription.
-   Confirm both stock/ETF and option data availability.
+## How it works
 
-## Read-only verification
+`webull_broker.py` answers the same requests HawkBot already sends to Tradier
+and returns the same response shapes. Strategies, budgets, stops, exit tracking
+and recovery therefore run through the existing code.
 
-Install the official SDK in the intended Python environment:
-```bash
-python -m pip install -r requirements-webull.txt
-```
+| Part | Behaviour |
+| --- | --- |
+| Balances | USD figures from Webull. Entries may use only Webull's `option_buying_power`; if it is missing, entries are blocked. |
+| Options permission | Webull's API does not report it. Shown as UNKNOWN until an option position or fill confirms it, or Webull rejects an order because options are not open. |
+| Contracts | Only listed, openable, standard 100-share contracts. The chain covers the 61 strikes nearest the underlying price. |
+| Quotes | Option bid/ask time comes from the option snapshot, SPY bid/ask time from the depth quote. An undated quote fails the freshness check. |
+| Entries | Limit order at the ask that passed the budget checks, after Webull's own preview. Unfilled after 5 seconds: cancelled. Partly filled: the rest is cancelled and only the bought quantity is logged. |
+| Exits | Limit order up to 5% under the bid, so a falling market can still fill it. Unfilled after 5 seconds: cancelled, and the stop is armed again. |
+| Uncertain orders | Never resent. Buys stay blocked until the earlier one is resolved; exits are reconciled by their client order ID. |
+| Broker switch | Needs no open positions or orders, and a validated Webull account. Turns the bot and automatic entries off. |
 
-Use private environment variables or the bot server's existing protected
-.env file. Never commit the actual values. The diagnostic defaults to the
-sandbox; the production credentials use a distinct prefix.
+Orders are limits because Webull's pages disagree on whether options accept
+market orders.
 
-```text
-WEBULL_SANDBOX_APP_KEY=
-WEBULL_SANDBOX_APP_SECRET=
-WEBULL_SANDBOX_ACCOUNT_NUMBER=
-WEBULL_LIVE_APP_KEY=
-WEBULL_LIVE_APP_SECRET=
-WEBULL_LIVE_ACCOUNT_NUMBER=
-```
+If an uncertain buy later turns out to have filled, new buys stay blocked until
+it is recorded and HawkBot is restarted, because today's budget does not include it.
 
-The account number is optional for account discovery. When supplied, it must
-match a single account in the credential's account list.
+Leaving Webull also needs a working Webull connection. If access is lost while
+Webull is selected, check positions in the Webull app, then set `"broker"` to
+`"tradier"` and `"bot_enabled"` to `false` in `config.json` with HawkBot stopped.
 
-```bash
-python webull_connection.py --environment sandbox
-python webull_connection.py --environment live --stock-data
-```
+## Setup
 
-The script prints masked identifiers, known account-type/status/option-level
-fields when present, and response field names/types from balance, positions
-and historical stock bars. It does not claim that credentials imply options
-permission, that cash equals options buying power, or that a bar response is
-a fresh quote. SDK authentication may require the account owner's 2FA.
-Keep SDK token files outside source control. No live order is necessary to
-verify the account connection.
+1. In the Webull app, confirm the account may buy calls and puts.
+2. Get API access and create credentials in Webull's Developer Console.
+3. Subscribe to the OpenAPI stock and option (OPRA) market data. It is separate
+   from the app's quote subscription.
+4. Install the SDK:
 
-## Remaining integration work
+   ```bash
+   python -m pip install -r requirements-webull.txt
+   ```
 
-- Confirm actual SDK response shapes, account identity, option permissions,
-  buying power, and positions. Check whether endpoint pagination is needed.
-- Implement Webull option contract listing, quote snapshots, bars, exchange
-  timestamps, entitlements and rate limits. Confirm SPY and locked-option
-  bid/ask age independently; preserve the existing five-second entry gate.
-- Validate option deliverable and multiplier. Adapt order previews and
-  limit-price entries to the existing per-trade and daily cost caps.
-- Integrate order status, fill quantities, cancellations and client order ID
-  reconciliation. Never retry an uncertain submission blindly.
-- Reuse the existing bid-based exit strategy with Webull quote and position
-  semantics. Webull does not support native trailing-stop-loss option orders.
-- Add broker/account isolation and UI selection, then exercise sandbox
-  entry/exit, timeout, partial fills, delayed position reports and restarts
-  before enabling live submissions. Confirm no stale Tradier state crosses
-  into Webull.
+5. Put the `WEBULL_SANDBOX_*` values from `.env.example` in the private `.env`.
+   Never commit them.
+6. Run the read-only check first. It waits up to 5 minutes for the 2FA approval;
+   the dashboard waits only 10 seconds and retries after a minute.
 
-The current helper constructs only request descriptions. Its fee input
-must come from a verified preview, and its standard 100-share multiplier
-assumption must be confirmed against contract metadata before use. It does
-not check exchange price increments. The diagnostic is tested against the real
-SDK 3.1.4 with mocked HTTP; real API responses, field names and order
-acceptance remain unverified.
+   ```bash
+   python webull_connection.py --environment sandbox --stock-data
+   ```
 
-## Local test command
+## To confirm in the sandbox before any live use
+
+- `cost_price` is per share, not per contract. Stops and P/L depend on it.
+- Real field names, position and order shapes, and list delays match the documentation.
+- Entry, exit, partial fill, cancel, timeout and restart all behave as mocked.
+- Minute-bar timestamps mark the start of the minute, and daily bars carry the right date.
+- Marketable limit exits fill quickly enough, and prices land on accepted ticks.
+- Request limits hold with the dashboard open. Sandbox market data allows 30
+  requests a minute and is about 15 minutes delayed.
+- ETFs other than SPY, QQQ, IWM and DIA are requested as stocks and may not quote.
+
+## Tests
 
 ```bash
-python tests/run_isolated.py tests.test_webull_connection tests.test_webull_option_order tests.test_webull_sdk_contract
+python tests/run_isolated.py
 ```
 
-The SDK contract tests are skipped unless `requirements-webull.txt` is installed.
+The real-SDK tests are skipped unless `requirements-webull.txt` is installed.
 
-## Official documentation
+## Webull documentation
 
-- https://www.webull.com/help/faq/10512-Application-Programming-Interfaces-APIs
 - https://developer.webull.com/apis/docs/sdk/
-- https://developer.webull.com/apis/docs/trade-api/account/
 - https://developer.webull.com/apis/docs/trade-api/options/
-- https://developer.webull.com/apis/docs/market-data-api/getting-started/
-- https://developer.webull.com/apis/docs/reference/option-contract-list/
-- https://developer.webull.com/apis/docs/reference/option-snapshot/
+- https://developer.webull.com/apis/docs/trade-api/faq/
+- https://developer.webull.com/apis/docs/rate-limits/
