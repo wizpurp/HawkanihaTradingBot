@@ -3,13 +3,14 @@
 No network calls. These payloads are for future preview/integration testing.
 HawkBot must reconcile orders and positions before using a submission API.
 """
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 import re
+from zoneinfo import ZoneInfo
 
 
 def build_limit_option_order(contract, *, intent, quantity, limit_price,
-                             client_order_id, max_cost=None, estimated_fees=None):
+                             client_order_id, max_cost=None, estimated_fees=None, today=None):
     """Convert a compact OCC contract symbol to a Webull V3 option payload.
 
     For buys, a hard maximum cost and a known fee estimate are required;
@@ -17,12 +18,17 @@ def build_limit_option_order(contract, *, intent, quantity, limit_price,
     Only standard unadjusted US equity/ETF contracts are supported by this
     preparatory helper. The caller must verify the deliverable/multiplier
     against the broker's contract reference before submitting.
+
+    Expired contracts are refused; today defaults to the New York date.
     """
-    match = re.fullmatch(r"([A-Z]{1,6})(\d{6})([CP])(\d{8})", contract or "")
+    match = re.fullmatch(r"([A-Z]{1,6})([0-9]{6})([CP])([0-9]{8})",
+                         contract if isinstance(contract, str) else "")
     if not match:
         raise ValueError("Invalid or nonstandard OCC option symbol")
     underlying, expiration, kind, strike = match.groups()
     expiry = date(2000 + int(expiration[:2]), int(expiration[2:4]), int(expiration[4:]))
+    if expiry < (today or datetime.now(ZoneInfo("America/New_York")).date()):
+        raise ValueError("Contract has expired")
     if int(strike) <= 0:
         raise ValueError("Invalid strike")
     if intent not in ("BUY_TO_OPEN", "SELL_TO_CLOSE"):

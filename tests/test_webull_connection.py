@@ -84,6 +84,8 @@ class WebullConnectionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, patch.dict("sys.modules", modules), patch("webull_connection.Path.home", return_value=Path(directory)):
             connection = resolve_webull_connection("sandbox", self.env)
             gateway = WebullReadOnlyGateway.connect(connection)
+            data.assert_not_called()
+            self.assertIsNone(gateway._market_data)
             api.assert_called_once_with("paper-key", "paper-secret", "us")
             api.return_value.add_endpoint.assert_called_once_with("us", "api.sandbox.webull.com")
             api.return_value.set_token_dir.assert_called_once_with(str(Path(directory) / ".hawkaniha-webull" / "sandbox"))
@@ -122,7 +124,12 @@ class WebullConnectionTests(unittest.TestCase):
         self.data.get_batch_history_bar.return_value = response([{"timestamp": 123, "close": "1.20"}])
         result = self.gateway.check_stock_data()
         self.assertFalse(result["freshness_verified"])
-        self.data.get_batch_history_bar.assert_called_once_with(["SPY"], "US_STOCK", "M1", 1)
+        self.data.get_batch_history_bar.assert_called_once_with(["SPY"], "US_ETF", "M1", 1)
+
+    def test_stock_category(self):
+        self.data.get_batch_history_bar.return_value = response([])
+        self.gateway.check_stock_data("AAPL")
+        self.data.get_batch_history_bar.assert_called_once_with(["AAPL"], "US_STOCK", "M1", 1)
 
     def test_stock_data_forbidden(self):
         self.data.get_batch_history_bar.return_value = response({}, 403)

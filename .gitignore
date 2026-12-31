@@ -49,3 +49,6 @@ data/shadow_candidate_quotes.csv
 config.backup.json
 data/option_exit_state.json*
 data/option_exit_recovery.json*
+# Webull SDK rotated logs and default token location
+webull_*_sdk.log*
+conf/token.txt

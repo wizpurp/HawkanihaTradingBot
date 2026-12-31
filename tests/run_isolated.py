@@ -79,7 +79,7 @@ def main(argv):
         build_copy(workspace, use_head)
         env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONIOENCODING="utf-8", HAWKANIHA_ISOLATED_TESTS="1")
         for key in list(env):
-            if key.startswith("TRADIER_"):
+            if key.startswith(("TRADIER_", "WEBULL_")):
                 del env[key]
         env.update(TRADIER_TOKEN="isolated-dummy", TRADIER_ACCOUNT="isolated-dummy",
                    TRADIER_BASE_URL="https://sandbox.tradier.com/v1")

@@ -23,7 +23,7 @@ branch submits an order or enables Webull trading.
 
 Install the official SDK in the intended Python environment:
 ```bash
-python -m pip install webull-openapi-python-sdk==3.1.4
+python -m pip install -r requirements-webull.txt
 ```
 
 Use private environment variables or the bot server's existing protected
@@ -75,14 +75,18 @@ verify the account connection.
 
 The current helper constructs only request descriptions. Its fee input
 must come from a verified preview, and its standard 100-share multiplier
-assumption must be confirmed against contract metadata before use. The
-SDK itself and real API responses have not been verified in this environment.
+assumption must be confirmed against contract metadata before use. It does
+not check exchange price increments. The diagnostic is tested against the real
+SDK 3.1.4 with mocked HTTP; real API responses, field names and order
+acceptance remain unverified.
 
 ## Local test command
 
 ```bash
-python tests/run_isolated.py tests.test_webull_connection tests.test_webull_option_order
+python tests/run_isolated.py tests.test_webull_connection tests.test_webull_option_order tests.test_webull_sdk_contract
 ```
+
+The SDK contract tests are skipped unless `requirements-webull.txt` is installed.
 
 ## Official documentation
 

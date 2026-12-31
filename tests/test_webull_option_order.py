@@ -1,4 +1,5 @@
 import unittest
+from datetime import date
 from webull_option_order import build_limit_option_order
 
 
@@ -6,7 +7,7 @@ class WebullOrderTests(unittest.TestCase):
     def order(self, **changes):
         params = dict(contract="SPY270104C00723000", intent="BUY_TO_OPEN", quantity=1,
                       limit_price="0.29", client_order_id="entry123",
-                      max_cost="30", estimated_fees="0.10")
+                      max_cost="30", estimated_fees="0.10", today=date(2027, 1, 4))
         params.update(changes)
         return build_limit_option_order(**params)
 
@@ -43,6 +44,18 @@ class WebullOrderTests(unittest.TestCase):
                         {"limit_price": "NaN"}, {"limit_price": "Infinity"}):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 self.order(**changes)
+
+    def test_expired_contract_refused(self):
+        self.order(today=date(2027, 1, 4))  # Same-day expiry is allowed.
+        with self.assertRaisesRegex(ValueError, "expired"):
+            self.order(today=date(2027, 1, 5))
+        with self.assertRaisesRegex(ValueError, "expired"):
+            self.order(contract="SPY200103C00300000", today=None)
+
+    def test_malformed_contract_types(self):
+        for contract in (None, 12345, "SPY\u0662\u06670104C00723000"):
+            with self.subTest(contract=contract), self.assertRaises(ValueError):
+                self.order(contract=contract)
 
     def test_stable_order_identity(self):
         self.assertEqual(self.order(), self.order())

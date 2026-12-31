@@ -4,14 +4,19 @@ The running Tradier gateway is unaffected. No order submission methods exist
 in this module. SDK clients are created only when explicitly requested.
 """
 import argparse
+import io
 import json
+import logging
 import os
 from pathlib import Path
 import re
+import sys
 from dataclasses import dataclass, field
 from typing import Mapping
 
 ENDPOINTS = {"sandbox": "api.sandbox.webull.com", "live": "api.webull.com"}
+# Webull lists ETFs under their own market data category.
+ETF_SYMBOLS = frozenset({"SPY", "QQQ", "IWM", "DIA"})
 
 
 class WebullConnectionError(RuntimeError):
@@ -41,6 +46,34 @@ def resolve_webull_connection(environment, environ=None):
     return WebullConnection(environment, key, secret)
 
 
+def _sdk_error(error, action):
+    """Describe an SDK exception using only its HTTP status and error code.
+
+    The SDK raises on every non-2xx response instead of returning it. Its
+    messages can contain account IDs, so they are never repeated.
+    """
+    details = []
+    status = getattr(error, "http_status", None)
+    if type(status) is int:
+        details.append(f"HTTP {status}")
+    code = getattr(error, "error_code", None)
+    if isinstance(code, str) and re.fullmatch(r"[A-Z][A-Z_]{2,63}", code):
+        details.append(code)
+    return WebullConnectionError(action + (f" ({', '.join(details)})" if details else ""))
+
+
+def _silence_sdk_logging(client):
+    """Stop the SDK logging requests to stdout and webull_*_sdk.log.
+
+    Without a configured logger, TradeClient and DataClient install both, and
+    failed requests are logged with unmasked account IDs. Registering a
+    discarded stream first prevents that.
+    """
+    client.set_stream_logger(log_level=logging.CRITICAL, stream=io.StringIO())
+    # Separate non-propagating logger, used when WEBULL_API_DEBUG=sdk.
+    logging.getLogger("webull.core.http.response").setLevel(logging.CRITICAL)
+
+
 def _read(call, *args):
     """Never print SDK exception messages or raw HTTP error bodies."""
     try:
@@ -51,8 +84,8 @@ def _read(call, *args):
         result = response.json()
     except WebullConnectionError:
         raise
-    except Exception:
-        raise WebullConnectionError("Webull request or response failed") from None
+    except Exception as error:
+        raise _sdk_error(error, "Webull request or response failed") from None
     if not isinstance(result, (dict, list)):
         raise WebullConnectionError("Unexpected Webull response")
     return result
@@ -101,15 +134,19 @@ class WebullReadOnlyGateway:
         self._market_data = market_data
 
     @classmethod
-    def connect(cls, connection):
+    def connect(cls, connection, *, with_market_data=False):
+        """Authenticate. Each SDK client repeats the token exchange, so the
+        market data client is created only when requested."""
         try:
             from webull.core.client import ApiClient
             from webull.trade.trade_client import TradeClient
-            from webull.data.data_client import DataClient
+            if with_market_data:
+                from webull.data.data_client import DataClient
         except ImportError:
             raise WebullConnectionError("Install the official webull-openapi-python-sdk") from None
         try:
             client = ApiClient(connection.app_key, connection.app_secret, "us")
+            _silence_sdk_logging(client)
             client.add_endpoint("us", connection.endpoint)
             token_dir = Path.home() / ".hawkaniha-webull" / connection.environment
             token_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
@@ -117,9 +154,12 @@ class WebullReadOnlyGateway:
                 token_dir.chmod(0o700)
             client.set_token_dir(str(token_dir))
             return cls(connection, account_client=TradeClient(client).account_v2,
-                       market_data=DataClient(client).market_data)
-        except Exception:
-            raise WebullConnectionError("Webull SDK initialization failed") from None
+                       market_data=DataClient(client).market_data if with_market_data else None)
+        except Exception as error:
+            if getattr(error, "error_code", None) == "ERROR_INIT_TOKEN":
+                raise WebullConnectionError(
+                    "Webull token is not verified; approve the 2FA request and retry") from None
+            raise _sdk_error(error, "Webull SDK initialization failed") from None
 
     def inspect(self, account_number=None):
         rows = _accounts(_read(self._account_client.get_account_list))
@@ -157,8 +197,9 @@ class WebullReadOnlyGateway:
             raise WebullConnectionError("Market data client is unavailable")
         if not isinstance(symbol, str) or not re.fullmatch(r"[A-Z][A-Z0-9.]{0,9}", symbol):
             raise WebullConnectionError("Invalid stock symbol")
-        result = _read(self._market_data.get_batch_history_bar, [symbol], "US_STOCK", "M1", 1)
-        return {"symbol": symbol, "bar_response_shape": _shape(result),
+        category = "US_ETF" if symbol in ETF_SYMBOLS else "US_STOCK"
+        result = _read(self._market_data.get_batch_history_bar, [symbol], category, "M1", 1)
+        return {"symbol": symbol, "category": category, "bar_response_shape": _shape(result),
                 "freshness_verified": False}
 
 
@@ -175,15 +216,17 @@ def main(argv=None):
         load_dotenv()
     try:
         connection = resolve_webull_connection(args.environment)
-        gateway = WebullReadOnlyGateway.connect(connection)
-        selected = os.environ.get("WEBULL_" + args.environment.upper() + "_ACCOUNT_NUMBER")
+        print("Connecting; the SDK may wait up to 5 minutes for 2FA approval.", file=sys.stderr)
+        gateway = WebullReadOnlyGateway.connect(connection, with_market_data=args.stock_data)
+        # Blank, as in the .env template, means discovery only.
+        selected = os.environ.get("WEBULL_" + args.environment.upper() + "_ACCOUNT_NUMBER", "").strip() or None
         summary = gateway.inspect(selected)
         if args.stock_data:
             summary["stock_data"] = gateway.check_stock_data()
         print(json.dumps(summary, indent=2))
         return 0
     except WebullConnectionError as error:
-        print(str(error))
+        print(str(error), file=sys.stderr)
         return 1
 
 
