@@ -1,6 +1,7 @@
 import re
 from flask import Flask, request, redirect, jsonify
 import requests
+from dotenv import load_dotenv
 import json
 import csv
 import os
@@ -13,8 +14,9 @@ from datetime import datetime, timedelta, time as datetime_time
 
 app = Flask(__name__)
 
-TOKEN = "0kkGC4Wj40dAv9GjOO6c7hioOiXM"
-ACCOUNT = "VA52467186"
+load_dotenv()
+TOKEN = os.environ["TRADIER_SANDBOX_TOKEN"]
+ACCOUNT = os.environ["TRADIER_SANDBOX_ACCOUNT"]
 BASE_URL = "https://sandbox.tradier.com/v1"
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 TRADES_FILE = os.path.join(APP_DIR, "trades.csv")

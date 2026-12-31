@@ -1,11 +1,14 @@
+import os
 import requests
+from dotenv import load_dotenv
 import json
 
 # Load config
 with open("config.json", "r") as f:
     config = json.load(f)
 
-TOKEN = "0kkGC4Wj40dAv9GjOO6c7hioOiXM"
+load_dotenv()
+TOKEN = os.environ["TRADIER_SANDBOX_TOKEN"]
 SYMBOL = config["symbol"]
 
 headers = {

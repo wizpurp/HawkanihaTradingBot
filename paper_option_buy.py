@@ -1,6 +1,9 @@
+import os
 import requests
+from dotenv import load_dotenv
 
-TOKEN = "0kkGC4Wj40dAv9GjOO6c7hioOiXM"
+load_dotenv()
+TOKEN = os.environ["TRADIER_SANDBOX_TOKEN"]
 
 r = requests.get(
     "https://sandbox.tradier.com/v1/markets/options/chains",

@@ -1,6 +1,9 @@
+import os
 import requests
+from dotenv import load_dotenv
 
-TOKEN = "rtGeL1UJ7QgsiKLqP3ixRGIJWmCS"
+load_dotenv()
+TOKEN = os.environ["TRADIER_LIVE_TOKEN"]
 
 r = requests.get(
     "https://api.tradier.com/v1/user/profile",
