@@ -16,6 +16,8 @@ class WebullOrderTests(unittest.TestCase):
         self.assertEqual(order["order_type"], "LIMIT")
         self.assertEqual(order["position_intent"], "BUY_TO_OPEN")
         self.assertEqual(order["limit_price"], "0.29")
+        # Webull requires these on the order as well as on the leg.
+        self.assertEqual((order["instrument_type"], order["market"], order["symbol"]), ("OPTION", "US", "SPY"))
         self.assertEqual(order["legs"][0], {
             "side": "BUY", "quantity": "1", "symbol": "SPY",
             "strike_price": "723", "option_expire_date": "2027-01-04",

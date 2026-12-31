@@ -12,15 +12,25 @@ from pathlib import Path
 import re
 import sys
 from dataclasses import dataclass, field
-from typing import Mapping
+
+from broker_connection import BrokerConnectionError
 
 ENDPOINTS = {"sandbox": "api.sandbox.webull.com", "live": "api.webull.com"}
 # Webull lists ETFs under their own market data category.
 ETF_SYMBOLS = frozenset({"SPY", "QQQ", "IWM", "DIA"})
+# Account classes that can hold US options.
+TRADING_CLASSES = frozenset({
+    "INDIVIDUAL_CASH", "INDIVIDUAL_MARGIN", "ROTH_IRA", "TRADITIONAL_IRA", "ROLLOVER_IRA",
+    "MANAGED_ROTH_IRA", "MANAGED_TRADITIONAL_IRA"})
 
 
-class WebullConnectionError(RuntimeError):
-    pass
+class WebullConnectionError(BrokerConnectionError):
+    """status and code come from Webull; both are None when no reply was received."""
+
+    def __init__(self, message, status=None, code=None):
+        super().__init__(message)
+        self.status = status
+        self.code = code
 
 
 @dataclass(frozen=True)
@@ -52,14 +62,12 @@ def _sdk_error(error, action):
     The SDK raises on every non-2xx response instead of returning it. Its
     messages can contain account IDs, so they are never repeated.
     """
-    details = []
     status = getattr(error, "http_status", None)
-    if type(status) is int:
-        details.append(f"HTTP {status}")
+    status = status if type(status) is int else None
     code = getattr(error, "error_code", None)
-    if isinstance(code, str) and re.fullmatch(r"[A-Z][A-Z_]{2,63}", code):
-        details.append(code)
-    return WebullConnectionError(action + (f" ({', '.join(details)})" if details else ""))
+    code = code if isinstance(code, str) and re.fullmatch(r"[A-Z][A-Z_]{2,63}", code) else None
+    details = ([f"HTTP {status}"] if status is not None else []) + ([code] if code else [])
+    return WebullConnectionError(action + (f" ({', '.join(details)})" if details else ""), status, code)
 
 
 def _silence_sdk_logging(client):
@@ -74,13 +82,45 @@ def _silence_sdk_logging(client):
     logging.getLogger("webull.core.http.response").setLevel(logging.CRITICAL)
 
 
+def open_sdk(connection, *, with_market_data=False, token_wait_seconds=None):
+    """Authenticate and return (trade_client, data_client or None).
+
+    Each SDK client repeats the token exchange, so the market data client is
+    created only when requested. token_wait_seconds limits how long the SDK
+    waits for 2FA approval (its default is 5 minutes).
+    """
+    try:
+        from webull.core.client import ApiClient
+        from webull.trade.trade_client import TradeClient
+        if with_market_data:
+            from webull.data.data_client import DataClient
+    except ImportError:
+        raise WebullConnectionError("Install the official webull-openapi-python-sdk") from None
+    try:
+        options = {} if token_wait_seconds is None else {"token_check_duration_seconds": token_wait_seconds}
+        client = ApiClient(connection.app_key, connection.app_secret, "us", **options)
+        _silence_sdk_logging(client)
+        client.add_endpoint("us", connection.endpoint)
+        token_dir = Path.home() / ".hawkaniha-webull" / connection.environment
+        token_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+        if os.name == "posix":
+            token_dir.chmod(0o700)
+        client.set_token_dir(str(token_dir))
+        return TradeClient(client), DataClient(client) if with_market_data else None
+    except Exception as error:
+        if getattr(error, "error_code", None) == "ERROR_INIT_TOKEN":
+            raise WebullConnectionError(
+                "Webull token is not verified; approve the 2FA request and retry") from None
+        raise _sdk_error(error, "Webull SDK initialization failed") from None
+
+
 def _read(call, *args):
     """Never print SDK exception messages or raw HTTP error bodies."""
     try:
         response = call(*args)
         status = response.status_code
         if status != 200:
-            raise WebullConnectionError(f"Webull request failed (HTTP {status})")
+            raise WebullConnectionError(f"Webull request failed (HTTP {status})", status)
         result = response.json()
     except WebullConnectionError:
         raise
@@ -135,31 +175,9 @@ class WebullReadOnlyGateway:
 
     @classmethod
     def connect(cls, connection, *, with_market_data=False):
-        """Authenticate. Each SDK client repeats the token exchange, so the
-        market data client is created only when requested."""
-        try:
-            from webull.core.client import ApiClient
-            from webull.trade.trade_client import TradeClient
-            if with_market_data:
-                from webull.data.data_client import DataClient
-        except ImportError:
-            raise WebullConnectionError("Install the official webull-openapi-python-sdk") from None
-        try:
-            client = ApiClient(connection.app_key, connection.app_secret, "us")
-            _silence_sdk_logging(client)
-            client.add_endpoint("us", connection.endpoint)
-            token_dir = Path.home() / ".hawkaniha-webull" / connection.environment
-            token_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
-            if os.name == "posix":
-                token_dir.chmod(0o700)
-            client.set_token_dir(str(token_dir))
-            return cls(connection, account_client=TradeClient(client).account_v2,
-                       market_data=DataClient(client).market_data if with_market_data else None)
-        except Exception as error:
-            if getattr(error, "error_code", None) == "ERROR_INIT_TOKEN":
-                raise WebullConnectionError(
-                    "Webull token is not verified; approve the 2FA request and retry") from None
-            raise _sdk_error(error, "Webull SDK initialization failed") from None
+        trade, data = open_sdk(connection, with_market_data=with_market_data)
+        return cls(connection, account_client=trade.account_v2,
+                   market_data=data.market_data if data else None)
 
     def inspect(self, account_number=None):
         rows = _accounts(_read(self._account_client.get_account_list))
@@ -171,10 +189,10 @@ class WebullReadOnlyGateway:
                 {"masked_account": _mask(row.get("account_number")),
                  "masked_api_id": _mask(row["account_id"]),
                  "account_type": _enum(row.get("account_type"), {"CASH", "MARGIN"}),
-                 "option_level": _enum(row.get("option_level"), {"LV1", "LV2", "LV3", "LV4"}),
-                 "account_status": _enum(row.get("account_status"), {"ACTIVE", "CLOSED", "PENDING_CLOSED"})}
+                 "account_class": _enum(row.get("account_class"), TRADING_CLASSES | {"FUTURES", "CRYPTO", "EVENTS_CASH"})}
                 for row in rows
             ],
+            "options_permission": "NOT REPORTED BY WEBULL API; confirm in the Webull app",
             "order_submission_enabled": False,
         }
         if account_number is not None:

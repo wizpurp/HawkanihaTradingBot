@@ -1,8 +1,4 @@
-"""Offline Webull single-leg option request construction.
-
-No network calls. These payloads are for future preview/integration testing.
-HawkBot must reconcile orders and positions before using a submission API.
-"""
+"""Webull single-leg option request construction. No network calls."""
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 import re
@@ -15,8 +11,7 @@ def build_limit_option_order(contract, *, intent, quantity, limit_price,
 
     For buys, a hard maximum cost and a known fee estimate are required;
     quantity is in contracts, each assumed to have the standard 100 multiplier.
-    Only standard unadjusted US equity/ETF contracts are supported by this
-    preparatory helper. The caller must verify the deliverable/multiplier
+    Only standard unadjusted US equity/ETF contracts are supported. The caller must verify the deliverable/multiplier
     against the broker's contract reference before submitting.
 
     Expired contracts are refused; today defaults to the New York date.
@@ -54,6 +49,9 @@ def build_limit_option_order(contract, *, intent, quantity, limit_price,
     return {
         "client_order_id": client_order_id,
         "combo_type": "NORMAL",
+        "instrument_type": "OPTION",
+        "market": "US",
+        "symbol": underlying,
         "order_type": "LIMIT",
         "quantity": str(quantity),
         "limit_price": format(price, ".2f"),

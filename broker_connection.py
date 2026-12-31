@@ -18,6 +18,7 @@ class BrokerConnectionError(RuntimeError):
 
 @dataclass(frozen=True)
 class Connection:
+    broker = "tradier"
     environment: str
     account: str = field(repr=False)
     token: str = field(repr=False)
@@ -42,6 +43,12 @@ def resolve_connection(config, environ=None):
     mode = config.get("broker_environment", legacy_environment(environ))
     if mode not in URLS:
         raise BrokerConnectionError("Unknown broker environment")
+    broker = config.get("broker", "tradier")
+    if broker == "webull":
+        from webull_broker import resolve_webull_account
+        return resolve_webull_account(mode, environ)
+    if broker != "tradier":
+        raise BrokerConnectionError("Unknown broker")
     prefix = "TRADIER_SANDBOX" if mode == "sandbox" else "TRADIER_LIVE"
     token = environ.get(prefix + "_TOKEN", "")
     account = environ.get(prefix + "_ACCOUNT", "")
@@ -107,8 +114,19 @@ class BrokerGateway:
         self.lock = threading.RLock()
         self.accounts = {}
         self.quotes = {}
+        self._webull = None
+
+    @property
+    def webull(self):
+        with self.lock:
+            if self._webull is None:
+                from webull_broker import WebullAdapter
+                self._webull = WebullAdapter(clock=self.clock)
+            return self._webull
 
     def request(self, connection, method, path, **kwargs):
+        if connection.broker == "webull":
+            return self.webull.request(connection, method, path, **kwargs)
         kwargs.pop("headers", None)
         kwargs.setdefault("timeout", 10)
         kwargs["allow_redirects"] = False
@@ -120,6 +138,18 @@ class BrokerGateway:
         except Exception:
             raise BrokerConnectionError("Broker request failed") from None
 
+    def fetch_account(self, connection):
+        """Verified balances and the pending order count for this account."""
+        if connection.broker == "webull":
+            return self.webull.fetch_account(connection)
+        response = self.request(connection, "GET", "/accounts/{account}/balances")
+        if response.status_code != 200:
+            raise BrokerConnectionError(f"Broker balance request HTTP {response.status_code}")
+        balances = response.json().get("balances")
+        if not isinstance(balances, dict) or str(balances.get("account_number", "")) != connection.account:
+            raise BrokerConnectionError("Broker account identity could not be verified")
+        return parse_balances(balances), number(balances.get("pending_orders_count"))
+
     def account(self, connection, force=False):
         with self.lock:
             now = self.clock()
@@ -127,14 +157,8 @@ class BrokerGateway:
             if force or now - cached.get("attempt", -1000) >= 60:
                 cached = dict(cached, attempt=now)
                 try:
-                    response = self.request(connection, "GET", "/accounts/{account}/balances")
-                    if response.status_code != 200:
-                        raise BrokerConnectionError(f"Broker balance request HTTP {response.status_code}")
-                    balances = response.json().get("balances")
-                    if not isinstance(balances, dict) or str(balances.get("account_number", "")) != connection.account:
-                        raise BrokerConnectionError("Broker account identity could not be verified")
-                    cached.update(values=parse_balances(balances), success=now, error=None,
-                                  pending_orders=number(balances.get("pending_orders_count")))
+                    values, pending_orders = self.fetch_account(connection)
+                    cached.update(values=values, success=now, error=None, pending_orders=pending_orders)
                 except BrokerConnectionError as error:
                     cached["error"] = str(error)
                 except Exception:
@@ -143,6 +167,7 @@ class BrokerGateway:
             age = now - cached["success"] if "success" in cached else None
             verified = age is not None and age < 120 and not cached.get("error")
             return {
+                "broker": connection.broker,
                 "environment": connection.environment,
                 "environment_label": ("LIVE — REAL MONEY" if connection.environment == "live" else "SANDBOX — PAPER MONEY") if verified else "UNKNOWN / CONNECTION ERROR",
                 "masked_account": "****" + connection.account[-4:],
@@ -151,6 +176,7 @@ class BrokerGateway:
                 "error": cached.get("error"), "age_seconds": age,
                 "last_success": datetime.fromtimestamp(cached["success"], timezone.utc).isoformat() if "success" in cached else None,
                 "balances": dict(cached.get("values", {})), "pending_orders": cached.get("pending_orders"),
+                "options_permission": self.webull.options_permission(connection) if connection.broker == "webull" else None,
             }
 
     def observe_quote(self, connection, quote):
