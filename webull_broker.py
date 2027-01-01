@@ -12,6 +12,7 @@ import base64
 import collections
 import hashlib
 import json
+import os
 import re
 import threading
 import time
@@ -58,6 +59,8 @@ MAX_PAGES = 20
 BUY_FILL_SECONDS = 5     # Then the unfilled remainder of a buy is cancelled...
 BUY_CANCEL_SECONDS = 5   # ...and the cancellation must be confirmed within this.
 UNRESOLVED_BUY_SECONDS = 60
+POSITION_LAG_SECONDS = 60
+BUY_STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "webull_unresolved_buys.json")
 EXIT_PRICE_CUSHION = Decimal("0.05")
 PENNY_SYMBOLS = frozenset({"SPY", "QQQ", "IWM"})  # One-cent option ticks at every price.
 
@@ -193,7 +196,7 @@ def exit_limit_price(symbol, bid):
 
 
 class WebullAdapter:
-    def __init__(self, open_client=open_sdk, clock=time.time, sleep=time.sleep):
+    def __init__(self, open_client=open_sdk, clock=time.time, sleep=time.sleep, state_file=BUY_STATE_FILE):
         self.open_client = open_client
         self.clock = clock
         self.sleep = sleep
@@ -203,8 +206,10 @@ class WebullAdapter:
         self.calls = collections.defaultdict(collections.deque)
         self.cache = {}
         self.permissions = {}
-        self.unresolved_buys = {}
-        self.unconfirmed_exits = collections.defaultdict(set)
+        self.recent_buys = {}
+        self.settle_checked = {}
+        self.state_file = state_file
+        self.unresolved_buys = None  # Loaded from state_file when first needed.
 
     # -- connection -----------------------------------------------------------------
 
@@ -224,6 +229,8 @@ class WebullAdapter:
             recent.append(self.clock())
 
     def _call(self, connection, name, function, *args, **kwargs):
+        if name == "place" and connection.environment != "sandbox" and not LIVE_ORDERS_ENABLED:
+            raise WebullConnectionError("Webull live orders are not enabled in this version", 403)
         if name in LIMITS:
             self._throttle(connection, name)
         try:
@@ -279,7 +286,7 @@ class WebullAdapter:
             order = self.order_detail(session, order_id)
             return Response({"order": order}) if order else Response({}, 404)
         routes = {
-            orders: lambda: collection("orders", "order", self.orders(session) if int(params.get("page", 1)) == 1 else []),
+            orders: lambda: collection("orders", "order", self.orders(session, params.get("exitTag")) if int(params.get("page", 1)) == 1 else []),
             "/accounts/{account}/positions": lambda: collection("positions", "position", self.positions(session)),
             "/markets/quotes": lambda: self.quotes(session, params["symbols"].split(",")),
             "/markets/options/expirations": lambda: collection("expirations", "date", self.expirations(session, params["symbol"])),
@@ -306,7 +313,8 @@ class WebullAdapter:
     def fetch_account(self, connection):
         """Same contract as BrokerGateway.fetch_account."""
         session = self.session(connection)
-        self._accounts(connection, session.trade)
+        if self._accounts(connection, session.trade) != session.account_id:
+            raise WebullConnectionError("Webull account identity changed")
         values = self.balances(session)
         pending = sum(order["status"] not in FINISHED for order in self.open_orders(session))
         return values, pending
@@ -390,7 +398,7 @@ class WebullAdapter:
         return price
 
     def expirations(self, session, symbol):
-        today = datetime.fromtimestamp(self.clock(), NEW_YORK).date()
+        today = self._today()
 
         def load():
             # Every expiration lists strikes near the money, so a narrow band finds them all.
@@ -521,7 +529,7 @@ class WebullAdapter:
             raise ValueError("Invalid option order")
         quantity = int(quantity)
         order_id = client_order_id(side, data.get("tag"))
-        today = datetime.fromtimestamp(self.clock(), NEW_YORK).date()
+        today = self._today()
 
         if side == "sell_to_close":
             bid = number(self.option_books(session, [symbol]).get(symbol, {}).get("bid"))
@@ -531,8 +539,14 @@ class WebullAdapter:
                 symbol, intent="SELL_TO_CLOSE", quantity=quantity, client_order_id=order_id,
                 limit_price=exit_limit_price(symbol, bid), today=today)
 
-        self._settle_unresolved_buy(session)
-        if any(order["side"] != "sell_to_close" and order["status"] not in FINISHED and order.get("option_symbol")
+        blocked = self.settle_buy(session.connection)
+        if blocked:
+            raise ValueError(blocked)
+        bought, when = self.recent_buys.get(session.connection.key, (None, 0))
+        if self.clock() - when < POSITION_LAG_SECONDS and not any(
+                row["symbol"] == bought for row in self.positions(session)):
+            raise ValueError(f"The last Webull buy ({bought}) is not in positions yet")
+        if any(order["side"] != "sell_to_close" and order["status"] not in FINISHED and order["class"] == "option"
                for order in self.open_orders(session)):
             raise ValueError("A Webull option buy order is still working")
         root = OCC.fullmatch(symbol).group(1)
@@ -564,23 +578,80 @@ class WebullAdapter:
             raise ValueError(f"Webull estimated cost {cost:.2f} exceeds option buying power {power:.2f}")
         return order_id, build(fees)
 
-    def _settle_unresolved_buy(self, session):
-        """Never buy again while an earlier buy could still exist unaccounted for."""
-        unresolved = self.unresolved_buys.get(session.connection.key)
-        if not unresolved:
-            return
-        order_id, submitted = unresolved
+    # Buys whose outcome is not known yet. Saved before each POST so that a crash or
+    # restart can neither repeat the buy nor hide it from today's budget.
+
+    @staticmethod
+    def _scope(connection):
+        """Same account after a credential change; never the account number itself."""
+        return f"{connection.environment}:{hashlib.sha256(connection.account.encode()).hexdigest()[:16]}"
+
+    def _unresolved(self):
+        if self.unresolved_buys is None:
+            try:
+                with open(self.state_file, encoding="utf-8") as handle:
+                    saved = json.load(handle)
+                for entry in saved.values():
+                    entry["order_id"], float(entry["submitted"]), date.fromisoformat(entry["day"])
+            except FileNotFoundError:
+                saved = {}
+            except (OSError, ValueError, TypeError, KeyError, AttributeError):
+                raise WebullConnectionError(f"Saved Webull buy state could not be read ({self.state_file}); new buys are blocked") from None
+            self.unresolved_buys = saved
+        return self.unresolved_buys
+
+    def _save_unresolved(self, connection, entry):
+        """Record (or with None, clear) this account's unresolved buy. True once on disk."""
+        updated = dict(self._unresolved())
+        updated.pop(self._scope(connection), None)
+        if entry:
+            updated[self._scope(connection)] = entry
+        temporary = self.state_file + ".tmp"
+        try:
+            os.makedirs(os.path.dirname(self.state_file), exist_ok=True)
+            with open(temporary, "w", encoding="utf-8") as handle:
+                json.dump(updated, handle)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, self.state_file)
+        except OSError:
+            return False  # Memory still matches the disk, so a block is kept rather than lost.
+        self.unresolved_buys = updated
+        return True
+
+    def settle_buy(self, connection, every=0):
+        """Advance an unresolved buy. Returns why new buys are blocked, or None.
+
+        The bot loop passes `every` so that this does not use up the order lookups exits need.
+        """
+        entry = self._unresolved().get(self._scope(connection))
+        if not entry:
+            return None
+        if self.clock() - self.settle_checked.get(connection.key, 0) < every:
+            return None
+        self.settle_checked[connection.key] = self.clock()
+        order_id, session = entry["order_id"], self.session(connection)
         order = self.order_detail(session, order_id)
         if order is None:
-            if self.clock() - submitted < UNRESOLVED_BUY_SECONDS:
-                raise ValueError(f"Earlier Webull buy {order_id} is still unconfirmed")
+            # That reply is also Webull's generic parameter error, so check the lists too.
+            order = next((row for row in self.orders(session) if row["id"] == order_id), None)
+        if order is None:
+            if self.clock() - entry["submitted"] < UNRESOLVED_BUY_SECONDS:
+                return f"Earlier Webull buy {order_id} is still unconfirmed"
         elif order["status"] not in FINISHED:
             self.cancel(session, order_id)
-            raise ValueError(f"Earlier Webull buy {order_id} is still working; cancellation requested")
-        elif order["exec_quantity"] != 0:
-            raise ValueError(f"Earlier Webull buy {order_id} filled but was not logged or counted in today's budget. "
-                             "Record it, then restart HawkBot to allow new buys")
-        self.unresolved_buys.pop(session.connection.key, None)
+            return f"Earlier Webull buy {order_id} is still working; cancellation requested"
+        elif order["exec_quantity"] is None:
+            return f"Earlier Webull buy {order_id} is {order['status']} but its filled quantity is unknown"
+        elif order["exec_quantity"] > 0 and entry["day"] == self._today().isoformat():
+            return (f"Earlier Webull buy {order_id} filled but was not logged or counted in today's budget. "
+                    "Record it in the trade log; new buys resume on the next trading day")
+        if not self._save_unresolved(connection, None):
+            return "Webull buy state could not be saved"
+        return None
+
+    def _today(self):
+        return datetime.fromtimestamp(self.clock(), NEW_YORK).date()
 
     # -- 4. submission, cancellation, fills -------------------------------------------
 
@@ -596,46 +667,52 @@ class WebullAdapter:
             before_submit()  # The checks above take time; repeat the freshness guard now.
 
         buying = data["side"] == "buy_to_open"
-        if buying:
-            self.unresolved_buys[connection.key] = (order_id, self.clock())
-        else:
-            self.unconfirmed_exits[connection.key].add(order_id)
+        if buying and not self._save_unresolved(connection, {
+                "order_id": order_id, "submitted": self.clock(), "day": self._today().isoformat()}):
+            return order_rejected("Webull buy could not be saved before sending; nothing was sent")
         try:
             self._call(connection, "place", session.trade.order_v3.place_order, session.account_id, [order])
         except WebullConnectionError as error:
             if definitely_refused(error):
-                self.unresolved_buys.pop(connection.key, None)
-                self.unconfirmed_exits[connection.key].discard(order_id)
+                if buying:
+                    self._save_unresolved(connection, None)
                 return order_rejected(error)
             if not buying:
                 raise  # The dashboard keeps its saved intent and reconciles by tag.
         if not buying:
-            self.unconfirmed_exits[connection.key].discard(order_id)
             # Accepted by the gateway only. The dashboard tracks this id to a fill.
             return Response({"order": {"id": order_id, "status": "ok"}})
-        return self._finish_buy(session, order_id)
+        return self._finish_buy(session, order_id, data["option_symbol"])
 
-    def _finish_buy(self, session, order_id):
+    def _finish_buy(self, session, order_id, symbol):
         """Follow a buy to its end; a resting limit order must not outlive its signal."""
-        started, cancelled = self.clock(), False
-        while self.clock() - started < BUY_FILL_SECONDS + BUY_CANCEL_SECONDS:
+        started, cancel_tried, cancelled = self.clock(), False, False
+        while not cancel_tried or self.clock() - started < BUY_FILL_SECONDS + BUY_CANCEL_SECONDS:
             self.sleep(1)
             try:
                 order = self.order_detail(session, order_id)
-                if order and order["status"] in FINISHED and order["exec_quantity"] is not None:
-                    self.unresolved_buys.pop(session.connection.key, None)
-                    if order["status"] != "filled" and order["exec_quantity"] > 0:
+            except WebullConnectionError:
+                order = None  # Still unknown. That must not prevent the cancellation below.
+            if order and order["status"] in FINISHED and order["exec_quantity"] is not None:
+                self._save_unresolved(session.connection, None)
+                if order["exec_quantity"] > 0:
+                    self.recent_buys[session.connection.key] = (symbol, self.clock())
+                    if order["status"] != "filled":
                         # The rest was cancelled, so what was bought is now a complete buy.
                         order = dict(order, status="filled", quantity=order["exec_quantity"], remaining_quantity=0)
-                    return Response({"order": order})
-                if self.clock() - started >= BUY_FILL_SECONDS and not cancelled:
+                return Response({"order": order})
+            if self.clock() - started >= BUY_FILL_SECONDS and not cancelled:
+                cancel_tried = True
+                try:
                     cancelled = self.cancel(session, order_id).status_code == 200
-            except WebullConnectionError:
-                pass  # Still unknown; keep checking until time runs out.
+                except WebullConnectionError:
+                    pass
         return Response({"order": {"id": order_id, "status": "unconfirmed"}})
 
     def cancel(self, session, order_id):
         """Ask for a cancellation. Only the order's later status proves it happened."""
+        if not order_id.startswith((EXIT_ID, BUY_ID)):
+            return Response({"errors": "Not a HawkBot order"}, 400)
         try:
             self._call(session.connection, "cancel", session.trade.order_v3.cancel_order,
                        session.account_id, order_id)
@@ -667,12 +744,18 @@ class WebullAdapter:
         intent = row.get("position_intent") or ("BUY_TO_OPEN" if opening else "SELL_TO_CLOSE")
         legs = row.get("legs") or []
         option = row.get("instrument_type") == "OPTION"
+        if status == "FAILED" and filled:
+            status = "CANCELLED"  # Partly filled first; "rejected" would hide the fill.
+        try:
+            contract = occ_symbol(legs[0]) if option and len(legs) == 1 else None
+        except WebullConnectionError:
+            contract = None  # Someone's unusual order must not hide every other order.
         if option and filled and opening:
             self.permissions[session.connection.key] = "CONFIRMED"
         return {
             "id": order_id, "tag": exit_tag(order_id), "status": STATUSES.get(status, status.lower() or "unknown"),
             "class": "option" if option else "equity", "symbol": row.get("symbol"),
-            "option_symbol": occ_symbol(legs[0]) if option and len(legs) == 1 else None,
+            "option_symbol": contract,
             "side": intent.lower(), "type": str(row.get("order_type") or "").lower(), "price": number(row.get("limit_price")),
             "quantity": total, "exec_quantity": filled,
             "remaining_quantity": total - filled if total is not None and filled is not None else None,
@@ -695,8 +778,12 @@ class WebullAdapter:
     def open_orders(self, session):
         return self._order_pages(session, "open orders", session.trade.order_v3.list_order_open)
 
-    def orders(self, session):
-        """Every order from the current New York day, plus anything still working."""
+    def orders(self, session, tag=None):
+        """Every order from the current New York day, plus anything still working.
+
+        Lists can lag, so an exit tag is also looked up directly. This needs no
+        memory of the submission and therefore still works after a restart.
+        """
         now = datetime.fromtimestamp(self.clock(), NEW_YORK)
         stamp = lambda value: value.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
         start = now.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -704,9 +791,8 @@ class WebullAdapter:
         found.update((order["id"], order) for order in self._order_pages(
             session, "order history", session.trade.order_v3.list_order_history,
             start_time=stamp(start), end_time=stamp(now + timedelta(minutes=1))))
-        # Lists can lag, so look directly for exits whose submission got no clear reply.
-        for order_id in self.unconfirmed_exits[session.connection.key] - set(found):
-            order = self.order_detail(session, order_id)
+        if tag and str(tag).startswith(EXIT_TAG):
+            order = self.order_detail(session, client_order_id("sell_to_close", tag))
             if order:
-                found[order_id] = order
+                found[order["id"]] = order
         return list(found.values())

@@ -1,5 +1,6 @@
 """Webull chosen in the dashboard: entries, exits and switching through the real dashboard code."""
 import copy
+import os
 import time
 import unittest
 from unittest.mock import Mock, patch
@@ -14,9 +15,9 @@ CALL, PUT = "SPY301220C00700000", "SPY301220P00700000"
 REAL_QUOTE = dashboard.get_market_quote
 
 
-def make_gateway(api):
+def make_gateway(api, state_file):
     gateway = BrokerGateway(Mock(), api.clock)
-    gateway._webull = WebullAdapter(api.open, api.clock, api.sleep)
+    gateway._webull = WebullAdapter(api.open, api.clock, api.sleep, state_file=state_file)
     return gateway
 
 
@@ -31,7 +32,8 @@ class WebullDashboardCase(exits.BidExitCase):
         self.connection = ACCOUNT
         self.api = FakeWebull(time.time())
         self.api.books = {CALL: ("0.28", "0.30"), PUT: ("0.24", "0.26")}
-        self.gateway = make_gateway(self.api)
+        self.buy_state = os.path.join(self.directory.name, "webull_buys.json")
+        self.gateway = make_gateway(self.api, self.buy_state)
         for name, value in (("BROKER", self.gateway), ("submit_option_order", exits.REAL_SUBMIT_ORDER),
                             ("broker_request", exits.REAL_BROKER_REQUEST), ("get_market_quote", REAL_QUOTE),
                             ("WEBULL_EXIT_CANCEL_SECONDS", 0)):
@@ -199,7 +201,7 @@ class WebullExitTests(WebullDashboardCase):
 class BrokerSelectionTests(unittest.TestCase):
     def setUp(self):
         self.api = FakeWebull(time.time())
-        self.gateway = make_gateway(self.api)
+        self.gateway = make_gateway(self.api, os.devnull)  # These tests place no orders.
         self.tradier = Connection("sandbox", "VA123456", "token")
         self.gateway.transport.get.side_effect = lambda url, **_: Mock(status_code=200, json=lambda: (
             {"positions": self.tradier_positions} if url.endswith("positions") else

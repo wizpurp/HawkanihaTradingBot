@@ -23,14 +23,19 @@ and recovery therefore run through the existing code.
 | Quotes | Option bid/ask time comes from the option snapshot, SPY bid/ask time from the depth quote. An undated quote fails the freshness check. |
 | Entries | Limit order at the ask that passed the budget checks, after Webull's own preview. Unfilled after 5 seconds: cancelled. Partly filled: the rest is cancelled and only the bought quantity is logged. |
 | Exits | Limit order up to 5% under the bid, so a falling market can still fill it. Unfilled after 5 seconds: cancelled, and the stop is armed again. |
-| Uncertain orders | Never resent. Buys stay blocked until the earlier one is resolved; exits are reconciled by their client order ID. |
+| Uncertain orders | Never resent. Buys are saved to disk before sending and block new ones, across restarts, until resolved. Exits are looked up by their client order ID. |
 | Broker switch | Needs no open positions or orders, and a validated Webull account. Turns the bot and automatic entries off. |
 
 Orders are limits because Webull's pages disagree on whether options accept
 market orders.
 
-If an uncertain buy later turns out to have filled, new buys stay blocked until
-it is recorded and HawkBot is restarted, because today's budget does not include it.
+If an uncertain buy later turns out to have filled, new buys stay blocked for the
+rest of that trading day, because today's budget does not include it. Stops still
+manage the position.
+
+An uncertain exit is never sent again while it might exist. Only when Webull's
+direct lookup and its order lists all show no such order three times, at least
+30 seconds later, and the position is unchanged, may a stop send a new exit.
 
 Leaving Webull also needs a working Webull connection. If access is lost while
 Webull is selected, check positions in the Webull app, then set `"broker"` to
@@ -58,6 +63,8 @@ Webull is selected, check positions in the Webull app, then set `"broker"` to
    ```
 
 ## To confirm in the sandbox before any live use
+
+Step-by-step: `WEBULL_SANDBOX_CHECKLIST.md`.
 
 - `cost_price` is per share, not per contract. Stops and P/L depend on it.
 - Real field names, position and order shapes, and list delays match the documentation.

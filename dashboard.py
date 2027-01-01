@@ -3259,6 +3259,19 @@ def process_pending_exit(symbol, positions=None, initial_response="", retries=1)
     return advance_identified_exit(record, execution, config)
 
 
+@broker_session
+def settle_webull_buy(config):
+    """Chase a Webull buy whose outcome was unclear, even when no new entry is due."""
+    if config.get("broker") != "webull":
+        return
+    try:
+        blocked = BROKER.webull.settle_buy(resolve_connection(config), every=EXIT_RECONCILE_INTERVAL_SECONDS)
+    except BrokerConnectionError as error:
+        blocked = f"Webull buy check failed: {error}"
+    if blocked:
+        set_last_error(blocked)
+
+
 def cancel_stale_limit_exit(record):
     """A Webull exit is a limit order that the market can move away from. Ask to cancel it;
     once the broker confirms, the normal failed-exit path re-arms the stops and prices a new exit."""
@@ -3351,14 +3364,16 @@ def complete_exit_order(record, execution, filled, config):
     return "FAILED"
 
 
-def fetch_broker_orders_for_reconciliation():
+def fetch_broker_orders_for_reconciliation(tag=""):
     """Every order Tradier reports for today's session. Returns (orders, error)."""
     orders = []
+    # Webull's lists can lag, so its adapter also looks this exit up directly.
+    lookup = {"exitTag": tag} if tag and load_config().get("broker") == "webull" else {}
     for page in range(1, EXIT_ORDER_LOOKUP_MAX_PAGES + 1):
         try:
             response = broker_request(
                 "GET", "/accounts/{account}/orders", headers=headers(), timeout=5,
-                params={"includeTags": "true", "limit": EXIT_ORDER_LOOKUP_LIMIT, "page": page},
+                params={"includeTags": "true", "limit": EXIT_ORDER_LOOKUP_LIMIT, "page": page, **lookup},
             )
             if response.status_code != 200:
                 return None, f"HTTP {response.status_code}"
@@ -3417,7 +3432,7 @@ def reconcile_unidentified_exit(record, positions, config):
         return "PENDING"
     update_pending_exit(record, last_reconcile_epoch=now_epoch)
 
-    orders, error = fetch_broker_orders_for_reconciliation()
+    orders, error = fetch_broker_orders_for_reconciliation(record.get("tag"))
     if error:
         return mark_exit_unresolved(record, "ORDER_LOOKUP_FAILED", f"{broker_name()} order lookup failed ({error}).")
 
@@ -3493,7 +3508,7 @@ def manual_clear_evidence(record):
         if status:
             return "BLOCKED", f"Broker reports order {order_id} is {status}. Cancel it in {broker_name()} first; the bot will then finish this automatically."
 
-    orders, error = fetch_broker_orders_for_reconciliation()
+    orders, error = fetch_broker_orders_for_reconciliation(record.get("tag"))
     if error:
         return "UNVERIFIED", f"order lookup failed ({error})"
     live = live_related_orders(orders, record)
@@ -3533,7 +3548,7 @@ def advance_operator_hold(record, config):
     if now_epoch - record.get("last_reconcile_epoch", 0) < EXIT_RECONCILE_INTERVAL_SECONDS:
         return "PENDING"
     update_pending_exit(record, last_reconcile_epoch=now_epoch)
-    orders, error = fetch_broker_orders_for_reconciliation()
+    orders, error = fetch_broker_orders_for_reconciliation(record.get("tag"))
     if error:
         return mark_exit_unresolved(record, "ORDER_LOOKUP_FAILED", f"{broker_name()} order lookup failed ({error}).")
     return evaluate_operator_hold(record, orders, config)
@@ -7159,6 +7174,7 @@ def surfer_bot_loop():
             config = load_config()
             interval = int(config.get("scanner", {}).get("interval_seconds", 60))
             exit_poll_interval_ms = clamp_int(config["strategy"].get("exit_poll_interval_ms", 1000), 100, 5000, 1000)
+            settle_webull_buy(config)
             if has_unsettled_exits():
                 # Runs regardless of market hours or open positions so a fill is never lost.
                 process_all_pending_exits(get_position())

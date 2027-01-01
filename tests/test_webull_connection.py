@@ -88,7 +88,9 @@ class WebullConnectionTests(unittest.TestCase):
             self.assertIsNone(gateway._market_data)
             api.assert_called_once_with("paper-key", "paper-secret", "us")
             api.return_value.add_endpoint.assert_called_once_with("us", "api.sandbox.webull.com")
-            api.return_value.set_token_dir.assert_called_once_with(str(Path(directory) / ".hawkaniha-webull" / "sandbox"))
+            api.return_value.set_token_dir.assert_called_once()
+            token_dir = Path(api.return_value.set_token_dir.call_args.args[0])
+            self.assertEqual(token_dir.parent, Path(directory) / ".hawkaniha-webull" / "sandbox")
             self.assertIs(gateway._account_client, trade.return_value.account_v2)
 
     def test_no_orders_api(self):

@@ -161,7 +161,7 @@ class FakeWebull:
         self.calls.append(("place", orders))
         order, = orders
         failure = self.fail.get("place")
-        if failure is None or failure.http_status is None or failure.http_status >= 500:
+        if failure is None or failure.http_status is None or failure.http_status >= 500 or failure.http_status == 408:
             leg = order["legs"][0]
             self.orders[order["client_order_id"]] = {
                 "client_order_id": order["client_order_id"], "order_id": "W1", "symbol": order["symbol"],

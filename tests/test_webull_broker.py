@@ -1,4 +1,6 @@
 """Webull adapter against an in-memory Webull. No network, no real account."""
+import os
+import tempfile
 import unittest
 import uuid
 from decimal import Decimal
@@ -18,7 +20,10 @@ TAG = dashboard.EXIT_INTENT_TAG_PREFIX + "0123456789abcdef0123456789abcdef"
 class WebullCase(unittest.TestCase):
     def setUp(self):
         self.api = FakeWebull()
-        self.adapter = WebullAdapter(self.api.open, self.api.clock, self.api.sleep)
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.state_file = os.path.join(directory.name, "buys.json")
+        self.adapter = WebullAdapter(self.api.open, self.api.clock, self.api.sleep, state_file=self.state_file)
         self.gateway = BrokerGateway(Mock(), self.api.clock)
         self.gateway._webull = self.adapter
 
@@ -305,7 +310,8 @@ class OrderTests(WebullCase):
         self.api.fill_on_place, self.api.ignore_cancel = False, True
         self.assertEqual(self.post()["status"], "unconfirmed")
         self.assertIn("still working", self.post()["reason_description"])
-        self.adapter.unresolved_buys.clear()  # As after a restart.
+        os.remove(self.state_file)  # Even with no saved record, the open order is seen.
+        self.adapter.unresolved_buys = None
         self.assertIn("still working", self.post()["reason_description"])
         self.assertEqual(len(self.placed()), 1)
 
@@ -325,7 +331,7 @@ class OrderTests(WebullCase):
         with self.assertRaises(WebullConnectionError):
             self.post("sell_to_close")
         self.api.hidden = set(self.api.orders)
-        listed, = self.get(ORDERS)["orders"]["order"]
+        listed, = self.get(ORDERS, exitTag=TAG)["orders"]["order"]
         self.assertEqual(listed["tag"], TAG)
 
     def test_exit_needs_a_bid_and_a_hawkbot_tag(self):

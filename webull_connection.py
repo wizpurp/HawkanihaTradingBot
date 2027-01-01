@@ -4,6 +4,7 @@ The running Tradier gateway is unaffected. No order submission methods exist
 in this module. SDK clients are created only when explicitly requested.
 """
 import argparse
+import hashlib
 import io
 import json
 import logging
@@ -101,7 +102,9 @@ def open_sdk(connection, *, with_market_data=False, token_wait_seconds=None):
         client = ApiClient(connection.app_key, connection.app_secret, "us", **options)
         _silence_sdk_logging(client)
         client.add_endpoint("us", connection.endpoint)
-        token_dir = Path.home() / ".hawkaniha-webull" / connection.environment
+        # One folder per app key, so a login token is never offered for other credentials.
+        key_folder = hashlib.sha256(connection.app_key.encode()).hexdigest()[:12]
+        token_dir = Path.home() / ".hawkaniha-webull" / connection.environment / key_folder
         token_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
         if os.name == "posix":
             token_dir.chmod(0o700)
